@@ -147,9 +147,14 @@ async function runTests(): Promise<void> {
 
   const meta = await sharp(prepared.webpBuffer, { animated: true }).metadata();
   const totalWebpMs = (meta.delay || []).reduce((acc, d) => acc + d, 0);
+  const effectiveFps = (meta.pages || 0) / (totalWebpMs / 1000);
   assert.ok(
     totalWebpMs >= 9000 && totalWebpMs <= 10050,
     `Duración visual del WebP (${totalWebpMs}ms) debe quedar recortada cerca del máximo (~9.8s, <= 10s)`
+  );
+  assert.ok(
+    effectiveFps >= 9.5,
+    `El WebP debe mantener fluidez sin lag (>= 10 fps, fue ${effectiveFps.toFixed(1)} fps)`
   );
 
   assert.equal(prepared.audioBuffer.toString("ascii", 0, 4), "OggS");
@@ -169,7 +174,7 @@ async function runTests(): Promise<void> {
   );
 
   console.log(
-    `   OK en ${elapsedMs}ms: WebP=${(prepared.webpBuffer.length / 1024).toFixed(1)}KB (${totalWebpMs}ms), OGG=${(prepared.audioBuffer.length / 1024).toFixed(1)}KB (${probedOggSec?.toFixed(2)}s), dur=${prepared.seconds}s`
+    `   OK en ${elapsedMs}ms: WebP=${(prepared.webpBuffer.length / 1024).toFixed(1)}KB (${totalWebpMs}ms @ ${effectiveFps.toFixed(1)}fps), OGG=${(prepared.audioBuffer.length / 1024).toFixed(1)}KB (${probedOggSec?.toFixed(2)}s), dur=${prepared.seconds}s`
   );
 
   console.log("1b. Probando !s (createAnimatedSticker) con video de 15s -> recorte <= 10s y WebP <= 500KB...");

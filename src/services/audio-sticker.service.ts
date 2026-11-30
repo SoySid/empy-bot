@@ -299,21 +299,26 @@ interface WebpPreset {
   fps: number;
   quality: number;
   compressionLevel: number;
+  contentSize: number;
 }
 
 async function encodeAnimatedWebp(
   inputPath: string,
   outputPath: string,
   durationSec: number,
-  fps: number,
-  quality: number,
-  compressionLevel: number
+  preset: WebpPreset
 ): Promise<Buffer> {
+  const { fps, quality, compressionLevel, contentSize } = preset;
+  const vf =
+    contentSize >= 512
+      ? `fps=${fps},scale=512:512:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=512:512,format=yuv420p,setsar=1`
+      : `fps=${fps},scale=${contentSize}:${contentSize}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${contentSize}:${contentSize},pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=yuva420p,setsar=1`;
+
   await runFfmpeg([
     "-loglevel",
     "error",
     "-threads",
-    "0",
+    "2",
     "-fflags",
     "+genpts",
     "-i",
@@ -321,7 +326,7 @@ async function encodeAnimatedWebp(
     "-t",
     durationSec.toFixed(3),
     "-vf",
-    `scale=512:512:force_original_aspect_ratio=increase,crop=512:512,fps=${fps},setsar=1`,
+    vf,
     "-loop",
     "0",
     "-an",
@@ -341,8 +346,8 @@ async function encodeAnimatedWebp(
 }
 
 /**
- * Codifica un WebP animado 512x512 con chunk EXIF garantizando un peso <= 500 KB
- * mediante una escalera adaptativa de fps/calidad/compresión.
+ * Codifica un WebP animado 512x512 con chunk EXIF garantizando peso <= 500 KB,
+ * priorizando fluidez (>= 10-15 fps) y pocas pasadas de CPU según duración.
  */
 export async function encodeBoundedAnimatedWebp(
   inputPath: string,
@@ -351,15 +356,29 @@ export async function encodeBoundedAnimatedWebp(
   exifMeta?: StickerExifMeta
 ): Promise<Buffer> {
   const safeDuration = Math.max(0.5, Math.min(STICKER_EFFECTIVE_MAX_SEC, durationSec));
-  const presets: WebpPreset[] = [
-    safeDuration <= 5
-      ? { fps: 15, quality: 42, compressionLevel: 1 }
-      : { fps: 12, quality: 28, compressionLevel: 1 },
-    { fps: 10, quality: 20, compressionLevel: 2 },
-    { fps: 8, quality: 14, compressionLevel: 2 },
-    { fps: 6, quality: 10, compressionLevel: 2 },
-    { fps: 5, quality: 5, compressionLevel: 3 },
-  ];
+  const presets: WebpPreset[] =
+    safeDuration <= 4
+      ? [
+          { fps: 15, quality: 40, compressionLevel: 1, contentSize: 512 },
+          { fps: 15, quality: 24, compressionLevel: 1, contentSize: 512 },
+          { fps: 12, quality: 16, compressionLevel: 1, contentSize: 512 },
+          { fps: 12, quality: 12, compressionLevel: 1, contentSize: 384 },
+        ]
+      : safeDuration <= 7
+      ? [
+          { fps: 15, quality: 24, compressionLevel: 1, contentSize: 512 },
+          { fps: 12, quality: 16, compressionLevel: 1, contentSize: 512 },
+          { fps: 10, quality: 12, compressionLevel: 1, contentSize: 512 },
+          { fps: 12, quality: 12, compressionLevel: 1, contentSize: 384 },
+          { fps: 10, quality: 10, compressionLevel: 2, contentSize: 384 },
+        ]
+      : [
+          { fps: 12, quality: 20, compressionLevel: 1, contentSize: 512 },
+          { fps: 10, quality: 12, compressionLevel: 1, contentSize: 512 },
+          { fps: 12, quality: 10, compressionLevel: 1, contentSize: 384 },
+          { fps: 10, quality: 10, compressionLevel: 1, contentSize: 384 },
+          { fps: 8, quality: 8, compressionLevel: 2, contentSize: 320 },
+        ];
 
   const packName = exifMeta?.packName ?? "Empy-Bot";
   const publisher = exifMeta?.publisher ?? "Empy Sound";
@@ -367,14 +386,7 @@ export async function encodeBoundedAnimatedWebp(
 
   let lastSize = 0;
   for (const preset of presets) {
-    const rawWebp = await encodeAnimatedWebp(
-      inputPath,
-      outputPath,
-      safeDuration,
-      preset.fps,
-      preset.quality,
-      preset.compressionLevel
-    );
+    const rawWebp = await encodeAnimatedWebp(inputPath, outputPath, safeDuration, preset);
     const withExif = injectWebpExif(rawWebp, packName, publisher, emojis);
     lastSize = withExif.length;
     if (withExif.length <= MAX_STICKER_WEBP_BYTES) {
