@@ -7,6 +7,11 @@ import os from "os";
 import crypto from "crypto";
 import { Readable } from "stream";
 import { prisma } from "./db/prisma.js";
+import {
+  STICKER_EFFECTIVE_MAX_SEC,
+  encodeBoundedAnimatedWebp,
+  probeDurationSeconds,
+} from "./audio-sticker.service.js";
 
 ffmpeg.setFfmpegPath(ffmpegInstaller.path);
 
@@ -463,47 +468,35 @@ export async function createSticker(imageBuffer: Buffer): Promise<Buffer> {
     .toBuffer();
 }
 
-export async function createAnimatedSticker(videoBuffer: Buffer): Promise<Buffer> {
+export async function createAnimatedSticker(
+  videoBuffer: Buffer,
+  hintSeconds?: number
+): Promise<Buffer> {
+  const tempDir = path.resolve(process.cwd(), "temp");
+  await fs.promises.mkdir(tempDir, { recursive: true });
+
   const tempId = crypto.randomBytes(6).toString("hex");
-  const inputPath = path.join(os.tmpdir(), `in_${tempId}.mp4`);
-  const outputPath = path.join(os.tmpdir(), `out_${tempId}.webp`);
+  const inputPath = path.join(tempDir, `s_${tempId}_in.mp4`);
+  const outputPath = path.join(tempDir, `s_${tempId}_out.webp`);
 
-  fs.writeFileSync(inputPath, videoBuffer);
+  try {
+    await fs.promises.writeFile(inputPath, videoBuffer);
+    const probedSource = await probeDurationSeconds(inputPath);
+    const rawDuration = probedSource ?? hintSeconds ?? STICKER_EFFECTIVE_MAX_SEC;
+    const targetDuration = Math.max(0.5, Math.min(STICKER_EFFECTIVE_MAX_SEC, rawDuration));
 
-  return new Promise((resolve, reject) => {
-    ffmpeg(inputPath)
-      .inputOptions(["-ss 00:00:00", "-t 6"])
-      .outputOptions([
-        "-vcodec libwebp",
-        "-vf scale=512:512:force_original_aspect_ratio=increase,crop=512:512,fps=12",
-        "-loop 0",
-        "-compression_level 3",
-        "-an",
-        "-q:v 50",
-      ])
-      .toFormat("webp")
-      .save(outputPath)
-      .on("end", () => {
-        try {
-          const buffer = fs.readFileSync(outputPath);
-          resolve(buffer);
-        } catch (e) {
-          reject(e);
-        } finally {
-          try {
-            if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
-            if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
-          } catch {}
-        }
-      })
-      .on("error", (err) => {
-        try {
-          if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
-          if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
-        } catch {}
-        reject(err);
-      });
-  });
+    return await encodeBoundedAnimatedWebp(inputPath, outputPath, targetDuration, {
+      packName: "Empy-Bot",
+      publisher: "Empy Stickers",
+      emojis: ["✨"],
+    });
+  } finally {
+    for (const file of [inputPath, outputPath]) {
+      try {
+        if (fs.existsSync(file)) await fs.promises.unlink(file);
+      } catch {}
+    }
+  }
 }
 
 async function fastAnimatedStickerToVideo(stickerBuffer: Buffer, outputPath: string): Promise<Buffer> {

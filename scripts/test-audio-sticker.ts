@@ -10,10 +10,14 @@ import sharp from "sharp";
 import {
   AUDIO_STICKER_MIME,
   AudioStickerError,
+  MAX_STICKER_WEBP_BYTES,
+  STICKER_MAX_DURATION_SEC,
   attachAudioToStickerMessage,
   extractAudioStickerFromVideo,
   installAudioStickerEncoderPatch,
+  probeDurationSeconds,
 } from "../src/services/audio-sticker.service.js";
+import { createAnimatedSticker } from "../src/services/sticker.service.js";
 
 interface WireField {
   field: number;
@@ -67,9 +71,16 @@ function readWireFields(buf: Uint8Array): WireField[] {
   return out;
 }
 
-function generateTestVideo(withAudio: boolean, durationSec = 3): Buffer {
+function generateTestVideo(
+  withAudio: boolean,
+  durationSec = 3,
+  options?: { stereo44k?: boolean; highRes?: boolean }
+): Buffer {
   const outPath = path.join(os.tmpdir(), `empy_sa_test_${Date.now()}_${withAudio ? "av" : "v"}_${durationSec}.mp4`);
   try {
+    const size = options?.highRes ? "640x640" : "480x480";
+    const videoSource = `testsrc2=size=${size}:rate=24:duration=${durationSec}`;
+
     const args = withAudio
       ? [
           "-y",
@@ -78,11 +89,11 @@ function generateTestVideo(withAudio: boolean, durationSec = 3): Buffer {
           "-f",
           "lavfi",
           "-i",
-          `testsrc2=size=480x480:rate=24:duration=${durationSec}`,
+          videoSource,
           "-f",
           "lavfi",
           "-i",
-          `sine=frequency=440:duration=${durationSec}`,
+          `sine=frequency=440:sample_rate=${options?.stereo44k ? 44100 : 48000}:duration=${durationSec}`,
           "-c:v",
           "libx264",
           "-preset",
@@ -91,6 +102,7 @@ function generateTestVideo(withAudio: boolean, durationSec = 3): Buffer {
           "yuv420p",
           "-c:a",
           "aac",
+          ...(options?.stereo44k ? ["-ac", "2"] : []),
           "-shortest",
           outPath,
         ]
@@ -119,30 +131,63 @@ function generateTestVideo(withAudio: boolean, durationSec = 3): Buffer {
 }
 
 async function runTests(): Promise<void> {
-  console.log("1. Probando extracción FFmpeg (video 7s con audio -> WebP + OGG/Opus sincronizados)...");
-  const avVideo = generateTestVideo(true, 7);
+  console.log("1. Probando !sa con video largo (15s 640x640 + estéreo 44.1kHz -> recorte <= 10s, WebP <= 500KB, OGG <= 60KB)...");
+  const longAvVideo = generateTestVideo(true, 15, { stereo44k: true, highRes: true });
   const t0 = Date.now();
-  const prepared = await extractAudioStickerFromVideo(avVideo, 7);
+  const prepared = await extractAudioStickerFromVideo(longAvVideo, 15);
   const elapsedMs = Date.now() - t0;
 
   assert.equal(prepared.webpBuffer.toString("ascii", 0, 4), "RIFF");
   assert.equal(prepared.webpBuffer.toString("ascii", 8, 12), "WEBP");
   assert.ok(prepared.webpBuffer.includes(Buffer.from("EXIF")), "El WebP debe incluir chunk EXIF");
-  assert.ok(prepared.webpBuffer.length <= 800 * 1024, "El WebP debe pesar <= 800 KB");
+  assert.ok(
+    prepared.webpBuffer.length <= MAX_STICKER_WEBP_BYTES,
+    `El WebP debe pesar <= 500 KB (fue ${(prepared.webpBuffer.length / 1024).toFixed(1)} KB)`
+  );
 
   const meta = await sharp(prepared.webpBuffer, { animated: true }).metadata();
   const totalWebpMs = (meta.delay || []).reduce((acc, d) => acc + d, 0);
   assert.ok(
-    totalWebpMs >= 6500 && totalWebpMs <= 7500,
-    `Duración visual del WebP (${totalWebpMs}ms) debe coincidir con el audio de 7s`
+    totalWebpMs >= 9000 && totalWebpMs <= 10050,
+    `Duración visual del WebP (${totalWebpMs}ms) debe quedar recortada cerca del máximo (~9.8s, <= 10s)`
   );
 
   assert.equal(prepared.audioBuffer.toString("ascii", 0, 4), "OggS");
-  assert.ok(prepared.audioBuffer.length > 0 && prepared.audioBuffer.length <= 900 * 1024);
-  assert.equal(prepared.seconds, 7);
-  console.log(
-    `   OK en ${elapsedMs}ms: WebP=${(prepared.webpBuffer.length / 1024).toFixed(1)}KB (${totalWebpMs}ms), OGG=${(prepared.audioBuffer.length / 1024).toFixed(1)}KB, dur=${prepared.seconds}s`
+  assert.ok(
+    prepared.audioBuffer.length > 0 && prepared.audioBuffer.length <= 60 * 1024,
+    `El OGG debe pesar <= 60 KB (fue ${(prepared.audioBuffer.length / 1024).toFixed(1)} KB)`
   );
+  assert.ok(prepared.seconds >= 9 && prepared.seconds <= STICKER_MAX_DURATION_SEC);
+
+  const oggTmp = path.join(os.tmpdir(), `empy_ogg_check_${Date.now()}.ogg`);
+  fs.writeFileSync(oggTmp, prepared.audioBuffer);
+  const probedOggSec = await probeDurationSeconds(oggTmp);
+  fs.unlinkSync(oggTmp);
+  assert.ok(
+    probedOggSec !== null && probedOggSec >= 9.0 && probedOggSec <= 10.0,
+    `La duración real del OGG (${probedOggSec}s) debe ser <= 10.0s`
+  );
+
+  console.log(
+    `   OK en ${elapsedMs}ms: WebP=${(prepared.webpBuffer.length / 1024).toFixed(1)}KB (${totalWebpMs}ms), OGG=${(prepared.audioBuffer.length / 1024).toFixed(1)}KB (${probedOggSec?.toFixed(2)}s), dur=${prepared.seconds}s`
+  );
+
+  console.log("1b. Probando !s (createAnimatedSticker) con video de 15s -> recorte <= 10s y WebP <= 500KB...");
+  const sWebp = await createAnimatedSticker(longAvVideo, 15);
+  assert.equal(sWebp.toString("ascii", 0, 4), "RIFF");
+  assert.equal(sWebp.toString("ascii", 8, 12), "WEBP");
+  assert.ok(sWebp.includes(Buffer.from("EXIF")), "El WebP de !s debe incluir EXIF");
+  assert.ok(
+    sWebp.length <= MAX_STICKER_WEBP_BYTES,
+    `El WebP de !s debe pesar <= 500 KB (fue ${(sWebp.length / 1024).toFixed(1)} KB)`
+  );
+  const sMeta = await sharp(sWebp, { animated: true }).metadata();
+  const sTotalMs = (sMeta.delay || []).reduce((acc, d) => acc + d, 0);
+  assert.ok(
+    sTotalMs >= 9000 && sTotalMs <= 10050,
+    `Duración visual de !s (${sTotalMs}ms) debe quedar recortada al máximo (~9.8s, <= 10s)`
+  );
+  console.log(`   OK !s: WebP=${(sWebp.length / 1024).toFixed(1)}KB (${sTotalMs}ms)`);
 
   console.log("2. Probando rechazo de video sin audio...");
   const silentVideo = generateTestVideo(false);
@@ -230,7 +275,7 @@ async function runTests(): Promise<void> {
     const decodedAudio = proto.Message.AudioMessage.decode(audioField.bytes);
     assert.equal(decodedAudio.mimetype, AUDIO_STICKER_MIME);
     assert.equal(decodedAudio.ptt, false);
-    assert.equal(decodedAudio.seconds, 7);
+    assert.equal(decodedAudio.seconds, prepared.seconds);
   };
 
   // Top-level encode

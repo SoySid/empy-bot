@@ -13,13 +13,16 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-export const AUDIO_STICKER_MAX_DURATION_SEC = 10;
-export const AUDIO_STICKER_MAX_SOURCE_SEC = 60;
+export const STICKER_MAX_DURATION_SEC = 10;
+export const STICKER_EFFECTIVE_MAX_SEC = 9.8;
+export const AUDIO_STICKER_MAX_DURATION_SEC = STICKER_MAX_DURATION_SEC;
 export const AUDIO_STICKER_MAX_SOURCE_BYTES = 20 * 1024 * 1024;
 export const AUDIO_STICKER_MIME = "audio/ogg; codecs=opus";
 
-const MAX_WEBP_BYTES = 800 * 1024;
-const MAX_AUDIO_BYTES = 900 * 1024;
+export const MAX_STICKER_WEBP_BYTES = 500 * 1024;
+const TARGET_WEBP_PRE_EXIF_BYTES = 495 * 1024;
+const MAX_AUDIO_BYTES = 60 * 1024;
+const MIN_AUDIO_DURATION_SEC = 0.25;
 const TEMP_DIR = path.resolve(process.cwd(), "temp");
 const DEFAULT_EMOJI = "🔊";
 
@@ -79,6 +82,7 @@ export type AudioStickerErrorCode =
   | "NO_AUDIO_TRACK"
   | "VIDEO_TOO_LARGE"
   | "AUDIO_TOO_LARGE"
+  | "WEBP_TOO_LARGE"
   | "PROCESSING_FAILED";
 
 export class AudioStickerError extends Error {
@@ -263,7 +267,7 @@ async function runFfmpeg(args: string[]): Promise<{ stdout: string; stderr: stri
   });
 }
 
-async function probeDurationSeconds(filePath: string): Promise<number | null> {
+export async function probeDurationSeconds(filePath: string): Promise<number | null> {
   try {
     await execFileAsync(ffmpegInstaller.path, ["-hide_banner", "-i", filePath], {
       windowsHide: true,
@@ -285,18 +289,33 @@ async function probeDurationSeconds(filePath: string): Promise<number | null> {
   return null;
 }
 
+export interface StickerExifMeta {
+  packName?: string;
+  publisher?: string;
+  emojis?: string[];
+}
+
+interface WebpPreset {
+  fps: number;
+  quality: number;
+  compressionLevel: number;
+}
+
 async function encodeAnimatedWebp(
   inputPath: string,
   outputPath: string,
   durationSec: number,
   fps: number,
-  quality: number
+  quality: number,
+  compressionLevel: number
 ): Promise<Buffer> {
   await runFfmpeg([
     "-loglevel",
     "error",
     "-threads",
     "0",
+    "-fflags",
+    "+genpts",
     "-i",
     inputPath,
     "-t",
@@ -306,15 +325,67 @@ async function encodeAnimatedWebp(
     "-loop",
     "0",
     "-an",
+    "-sn",
+    "-dn",
+    "-map_metadata",
+    "-1",
     "-vcodec",
     "libwebp",
     "-compression_level",
-    "0",
+    String(compressionLevel),
     "-q:v",
     String(quality),
     outputPath,
   ]);
   return fs.promises.readFile(outputPath);
+}
+
+/**
+ * Codifica un WebP animado 512x512 con chunk EXIF garantizando un peso <= 500 KB
+ * mediante una escalera adaptativa de fps/calidad/compresión.
+ */
+export async function encodeBoundedAnimatedWebp(
+  inputPath: string,
+  outputPath: string,
+  durationSec: number,
+  exifMeta?: StickerExifMeta
+): Promise<Buffer> {
+  const safeDuration = Math.max(0.5, Math.min(STICKER_EFFECTIVE_MAX_SEC, durationSec));
+  const presets: WebpPreset[] = [
+    safeDuration <= 5
+      ? { fps: 15, quality: 42, compressionLevel: 1 }
+      : { fps: 12, quality: 28, compressionLevel: 1 },
+    { fps: 10, quality: 20, compressionLevel: 2 },
+    { fps: 8, quality: 14, compressionLevel: 2 },
+    { fps: 6, quality: 10, compressionLevel: 2 },
+    { fps: 5, quality: 5, compressionLevel: 3 },
+  ];
+
+  const packName = exifMeta?.packName ?? "Empy-Bot";
+  const publisher = exifMeta?.publisher ?? "Empy Sound";
+  const emojis = exifMeta?.emojis ?? [DEFAULT_EMOJI];
+
+  let lastSize = 0;
+  for (const preset of presets) {
+    const rawWebp = await encodeAnimatedWebp(
+      inputPath,
+      outputPath,
+      safeDuration,
+      preset.fps,
+      preset.quality,
+      preset.compressionLevel
+    );
+    const withExif = injectWebpExif(rawWebp, packName, publisher, emojis);
+    lastSize = withExif.length;
+    if (withExif.length <= MAX_STICKER_WEBP_BYTES) {
+      return withExif;
+    }
+  }
+
+  throw new AudioStickerError(
+    "WEBP_TOO_LARGE",
+    `El sticker animado superó el límite de 500 KB de WhatsApp (${Math.round(lastSize / 1024)} KB). Probá con un video con menos movimiento.`
+  );
 }
 
 async function encodeOggOpus(
@@ -327,23 +398,39 @@ async function encodeOggOpus(
     await runFfmpeg([
       "-loglevel",
       "error",
+      "-fflags",
+      "+genpts",
       "-i",
       inputPath,
       "-t",
       durationSec.toFixed(3),
       "-vn",
+      "-sn",
+      "-dn",
       "-map",
       "0:a:0",
+      "-map_metadata",
+      "-1",
+      "-map_chapters",
+      "-1",
+      "-af",
+      "aresample=48000:async=1:first_pts=0,aformat=channel_layouts=mono",
       "-c:a",
       "libopus",
       "-b:a",
       bitrate,
-      "-ar",
-      "48000",
-      "-ac",
-      "1",
+      "-vbr",
+      "on",
+      "-compression_level",
+      "10",
+      "-frame_duration",
+      "20",
       "-application",
       "audio",
+      "-avoid_negative_ts",
+      "make_zero",
+      "-f",
+      "ogg",
       outputPath,
     ]);
   } catch (err: any) {
@@ -397,41 +484,60 @@ export async function extractAudioStickerFromVideo(
     await fs.promises.writeFile(inputPath, videoBuffer);
 
     const probedSource = await probeDurationSeconds(inputPath);
-    const rawDuration = probedSource ?? hintSeconds ?? AUDIO_STICKER_MAX_DURATION_SEC;
+    const rawDuration = probedSource ?? hintSeconds ?? STICKER_EFFECTIVE_MAX_SEC;
     const targetDuration = Math.max(
       0.5,
-      Math.min(AUDIO_STICKER_MAX_DURATION_SEC, rawDuration)
+      Math.min(STICKER_EFFECTIVE_MAX_SEC, rawDuration)
     );
 
-    // Preset fluido (15 fps) calibrado con compression_level 0 para mantener velocidad y fluidez
-    const initialFps = 15;
-    const initialQuality = targetDuration > 5 ? 25 : 35;
-
-    let [audioBuffer, webpBuffer] = await Promise.all([
-      encodeOggOpus(inputPath, oggPath, targetDuration, "48k"),
-      encodeAnimatedWebp(inputPath, webpPath, targetDuration, initialFps, initialQuality),
-    ]);
-
-    if (audioBuffer.length > MAX_AUDIO_BYTES) {
-      audioBuffer = await encodeOggOpus(inputPath, oggPath, targetDuration, "24k");
+    // Escala de bitrates pensada para mantenerse debajo de 60 KB (1 chunk sin depender de streamingSidecar)
+    const bitrates = ["32k", "24k", "16k"];
+    let audioBuffer: Buffer | null = null;
+    for (const bitrate of bitrates) {
+      const candidate = await encodeOggOpus(inputPath, oggPath, targetDuration, bitrate);
+      if (candidate.length <= MAX_AUDIO_BYTES) {
+        audioBuffer = candidate;
+        break;
+      }
     }
 
-    if (audioBuffer.length > MAX_AUDIO_BYTES) {
+    if (!audioBuffer) {
       throw new AudioStickerError(
         "AUDIO_TOO_LARGE",
         "El audio resultó demasiado pesado para WhatsApp."
       );
     }
 
-    // Si supera 800 KB, bajar suavemente a 12 fps manteniendo exactamente la misma duración que el audio
-    if (webpBuffer.length > MAX_WEBP_BYTES) {
-      webpBuffer = await encodeAnimatedWebp(inputPath, webpPath, targetDuration, 12, 18);
+    let probedAudioSec = await probeDurationSeconds(oggPath);
+    if (!probedAudioSec || probedAudioSec < MIN_AUDIO_DURATION_SEC) {
+      throw new AudioStickerError(
+        "NO_AUDIO_TRACK",
+        "El video no tiene una pista de audio reproducible."
+      );
     }
 
-    const webpWithExif = injectWebpExif(webpBuffer);
+    // Si por padding de Opus el archivo final supera 10.0s, re-recortar con margen de seguridad
+    if (probedAudioSec > STICKER_MAX_DURATION_SEC) {
+      const tighterSec = Math.min(targetDuration, 9.5);
+      audioBuffer = await encodeOggOpus(inputPath, oggPath, tighterSec, "24k");
+      probedAudioSec = await probeDurationSeconds(oggPath);
+      if (!probedAudioSec || probedAudioSec < MIN_AUDIO_DURATION_SEC) {
+        throw new AudioStickerError(
+          "NO_AUDIO_TRACK",
+          "El video no tiene una pista de audio reproducible."
+        );
+      }
+    }
+
+    const visualDuration = Math.max(
+      0.5,
+      Math.min(targetDuration, probedAudioSec, STICKER_EFFECTIVE_MAX_SEC)
+    );
+    const webpWithExif = await encodeBoundedAnimatedWebp(inputPath, webpPath, visualDuration);
+
     const clampedSeconds = Math.max(
       1,
-      Math.min(AUDIO_STICKER_MAX_DURATION_SEC, Math.round(targetDuration))
+      Math.min(STICKER_MAX_DURATION_SEC, Math.round(probedAudioSec))
     );
 
     return {
@@ -452,6 +558,10 @@ export async function sendAudioSticker(
 ): Promise<string> {
   installAudioStickerEncoderPatch();
 
+  console.log(
+    `[AudioSticker] Enviando sticker con audio: WebP=${(payload.webpBuffer.length / 1024).toFixed(1)}KB, OGG=${(payload.audioBuffer.length / 1024).toFixed(1)}KB, dur=${payload.seconds}s`
+  );
+
   const upload = sock.waUploadToServer;
   const [prepSticker, prepAudio] = await Promise.all([
     prepareWAMessageMedia({ sticker: payload.webpBuffer }, { upload }),
@@ -460,7 +570,8 @@ export async function sendAudioSticker(
         audio: payload.audioBuffer,
         mimetype: AUDIO_STICKER_MIME,
         ptt: false,
-      },
+        seconds: payload.seconds,
+      } as any,
       { upload }
     ),
   ]);

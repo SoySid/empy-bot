@@ -3,7 +3,6 @@ import { downloadContentFromMessage } from "@whiskeysockets/baileys";
 import {
   AUDIO_STICKER_MAX_DURATION_SEC,
   AUDIO_STICKER_MAX_SOURCE_BYTES,
-  AUDIO_STICKER_MAX_SOURCE_SEC,
   AudioStickerError,
   PrivateMediaQueueFullError,
   extractAudioStickerFromVideo,
@@ -86,17 +85,6 @@ export const saCommand: Command = {
     }
 
     const sourceSeconds = Number(videoMsg.seconds || 0);
-    if (sourceSeconds > AUDIO_STICKER_MAX_SOURCE_SEC) {
-      await sock.sendMessage(
-        remoteJid,
-        {
-          text: `⚠️ El video es demasiado largo (máximo ${AUDIO_STICKER_MAX_SOURCE_SEC} segundos de origen; el sticker toma los primeros ${AUDIO_STICKER_MAX_DURATION_SEC} s).`,
-        },
-        { quoted: msg as any }
-      );
-      return;
-    }
-
     const sourceLength = Number(videoMsg.fileLength || 0);
     if (sourceLength > AUDIO_STICKER_MAX_SOURCE_BYTES) {
       await sock.sendMessage(

@@ -1,7 +1,9 @@
 import { Command, CommandContext } from "../types.js";
 import {
+  BOT_ASTRO_PROFILE,
   normalizeSignName,
   getSynastryReading,
+  isBotAstrologyTarget,
 } from "../../services/astrology.service.js";
 import {
   resolveOrRegisterUser,
@@ -14,7 +16,7 @@ export const sinastriaCommand: Command = {
   name: "sinastria",
   aliases: ["compatibilidad", "matchastral", "parejaastral"],
   description: "Compara la química y compatibilidad astral entre vos y otro integrante del grupo.",
-  execute: async ({ sock, msg, remoteJid, args, senderProfile, contextInfo }: CommandContext) => {
+  execute: async ({ sock, msg, remoteJid, args, senderProfile, contextInfo, botDigits, botLidDigits }: CommandContext) => {
     if (msg.key) {
       await sock.sendMessage(remoteJid, { react: { text: "💫", key: msg.key } }).catch(() => {});
     }
@@ -23,16 +25,19 @@ export const sinastriaCommand: Command = {
     let signA = extractUserSignFromFacts(senderProfile?.facts);
 
     let targetUser: any = null;
+    let isBotTarget = isBotAstrologyTarget({ sock, contextInfo, args, botDigits, botLidDigits });
     const mentionedJid = contextInfo?.mentionedJid?.[0] || contextInfo?.participant;
 
-    if (mentionedJid) {
-      targetUser = await resolveOrRegisterUser(mentionedJid);
-    } else if (args.length > 0) {
-      const query = args[0].replace("@", "");
-      targetUser = findUserByNameOrAlias(query);
+    if (!isBotTarget) {
+      if (mentionedJid) {
+        targetUser = await resolveOrRegisterUser(mentionedJid);
+      } else if (args.length > 0) {
+        const query = args[0].replace("@", "");
+        targetUser = findUserByNameOrAlias(query);
+      }
     }
 
-    if (!targetUser) {
+    if (!isBotTarget && !targetUser) {
       await sock.sendMessage(
         remoteJid,
         {
@@ -47,8 +52,12 @@ export const sinastriaCommand: Command = {
       return;
     }
 
-    const nameB = targetUser.primaryName || formatUserName(targetUser.jid);
-    let signB = extractUserSignFromFacts(targetUser.facts);
+    const nameB = isBotTarget
+      ? BOT_ASTRO_PROFILE.name
+      : targetUser.primaryName || formatUserName(targetUser.jid);
+    let signB = isBotTarget
+      ? BOT_ASTRO_PROFILE.sign
+      : extractUserSignFromFacts(targetUser.facts);
 
     // Si los signos no están en los perfiles, permitir pasarlos en los args (ej: !sinastria @cris aries leo)
     if (!signA || !signB) {

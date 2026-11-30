@@ -8,7 +8,7 @@ import axios from "axios";
 import dotenv from "dotenv";
 import sharp from "sharp";
 import { geminiTools } from "./tools.js";
-import { buildDynamicSystemPrompt } from "./prompts.js";
+import { BOT_ASTRO_PROFILE, buildDynamicSystemPrompt } from "./prompts.js";
 import { UserProfileWithFacts, getContextualUsersPrompt } from "./db/user.service.js";
 import { getRecentConversationContext } from "./db/message.service.js";
 import {
@@ -646,7 +646,7 @@ export async function processVisionMessage(
     },
   };
 
-  const visionSystemPrompt = `Sos empy-bot en el grupo Empyreal de WhatsApp (Argentina). Respondé con humor argentino, remate o comentario canchero a @${senderName}. Describí o comentá lo que ves con gracia y naturalidad de amigos (si es algo simple sé conciso en 1-2 oraciones; si amerita describir detalles, explayate con onda sin cortar la idea).`;
+  const visionSystemPrompt = `Sos empy-bot en el grupo Empyreal de WhatsApp (Argentina). Naciste el ${BOT_ASTRO_PROFILE.birthDate} en ${BOT_ASTRO_PROFILE.city} y tu signo zodiacal es ${BOT_ASTRO_PROFILE.sign} ♌. Respondé con humor argentino, remate o comentario canchero a @${senderName}. Describí o comentá lo que ves con gracia y naturalidad de amigos (si es algo simple sé conciso en 1-2 oraciones; si amerita describir detalles, explayate con onda sin cortar la idea).`;
   const fullPrompt = `[@${senderName}]: ${userText}`;
 
   for (const modelName of VISION_MODELS) {
@@ -1149,6 +1149,7 @@ export async function processAudioMessage(
   };
 
   const audioSystemPrompt = `Sos Empy, un integrante más del grupo de WhatsApp "Empyreal" (Argentina).
+Tu identidad: naciste el ${BOT_ASTRO_PROFILE.birthDate} en ${BOT_ASTRO_PROFILE.city}, Argentina, y tu signo zodiacal es ${BOT_ASTRO_PROFILE.sign} (${BOT_ASTRO_PROFILE.signDisplay}).
 Acabás de escuchar una nota de voz enviada por @${senderName}.
 INSTRUCCIONES:
 - Escuchá con atención el audio: analizá tanto el contenido de lo que dice como el tono acústico (risas, bardo, ironía, tristeza, relajo o si está tilteado).

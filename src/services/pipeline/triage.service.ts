@@ -89,7 +89,7 @@ ${knownMembersStr}
 Determina si el usuario solicita información fáctica externa o en tiempo real que requiera buscar en internet:
 - SÍ requiere búsqueda web (needs_web_search = true): noticias, resultados deportivos, partidos, clima, cotizaciones (dólar, cripto), fechas históricas, eventos, lanzamientos, datos de personajes públicos externos, definiciones técnicas, etc.
 - NO requiere búsqueda web (needs_web_search = false):
-  * CUALQUIER consulta o mención sobre integrantes del grupo (${knownMembersStr}): NUNCA buscar en internet, son amigos del chat y NO figuras públicas (ej: si preguntan por "Leo", NO es Leo Messi; si preguntan por "Cris", NO es Cristiano Ronaldo).
+  * CUALQUIER consulta sobre el propio Empy (su signo zodiacal, cumpleaños, origen, creador) o sobre integrantes del grupo (${knownMembersStr}): NUNCA buscar en internet, son amigos del chat y NO figuras públicas (ej: si preguntan por "Leo", NO es Leo Messi; si preguntan por "Cris", NO es Cristiano Ronaldo).
   * Saludos, bromas, anécdotas personales, chicanas, opiniones subjetivas, mini-juegos o charla casual.
 
 Respondé ÚNICAMENTE un JSON:

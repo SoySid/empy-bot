@@ -1,5 +1,57 @@
 import * as Astro from "astronomy-engine";
 import { generateWithGemini } from "./ai.service.js";
+import { BOT_ASTRO_PROFILE } from "./prompts.js";
+
+export { BOT_ASTRO_PROFILE };
+
+function stripJidDigits(jid?: string | null): string {
+  if (!jid) return "";
+  return jid.split("@")[0].split(":")[0].replace(/\D/g, "");
+}
+
+export function isBotJid(
+  targetJid: string | undefined | null,
+  sock?: { user?: { id?: string; lid?: string } },
+  botDigits?: string,
+  botLidDigits?: string
+): boolean {
+  const targetDigits = stripJidDigits(targetJid);
+  if (!targetDigits) return false;
+
+  const candidates = [
+    botDigits,
+    botLidDigits,
+    stripJidDigits(sock?.user?.id),
+    stripJidDigits(sock?.user?.lid),
+  ].filter((d): d is string => Boolean(d));
+
+  return candidates.includes(targetDigits);
+}
+
+export function isBotAstrologyTarget(params: {
+  sock?: { user?: { id?: string; lid?: string } };
+  contextInfo?: { mentionedJid?: string[] | null; participant?: string | null } | null;
+  args?: string[];
+  botDigits?: string;
+  botLidDigits?: string;
+}): boolean {
+  const { sock, contextInfo, args = [], botDigits, botLidDigits } = params;
+  const mentionedList = contextInfo?.mentionedJid || [];
+  if (mentionedList.some((j) => isBotJid(j, sock, botDigits, botLidDigits))) {
+    return true;
+  }
+
+  if (
+    contextInfo?.participant &&
+    (!args[0] || args[0].startsWith("@")) &&
+    isBotJid(contextInfo.participant, sock, botDigits, botLidDigits)
+  ) {
+    return true;
+  }
+
+  const firstArg = (args[0] || "").replace(/^@/, "").trim().toLowerCase();
+  return firstArg === "empy" || firstArg === "empy-bot" || firstArg === "empybot";
+}
 
 export interface ZodiacSignInfo {
   name: string;
@@ -98,6 +150,7 @@ export function longitudeToSign(deg: number): { name: string; symbol: string; de
 const KNOWN_CITIES: Record<string, { lat: number; lon: number; name: string }> = {
   "buenos aires": { lat: -34.6037, lon: -58.3816, name: "Buenos Aires, Argentina" },
   "caba": { lat: -34.6037, lon: -58.3816, name: "CABA, Argentina" },
+  "corrientes": { lat: -27.4692, lon: -58.8306, name: "Corrientes, Argentina" },
   "cordoba": { lat: -31.4201, lon: -64.1888, name: "Córdoba, Argentina" },
   "córdoba": { lat: -31.4201, lon: -64.1888, name: "Córdoba, Argentina" },
   "rosario": { lat: -32.9468, lon: -60.6393, name: "Rosario, Argentina" },

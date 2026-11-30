@@ -3,6 +3,7 @@ import { downloadContentFromMessage } from "@whiskeysockets/baileys";
 import { createSticker, createAnimatedSticker, animatedStickerToVideo } from "../services/sticker.service.js";
 import {
   AUDIO_STICKER_MAX_SOURCE_BYTES,
+  AudioStickerError,
   PrivateMediaQueueFullError,
   runPrivateMediaTask,
   unwrapMediaMessage,
@@ -92,18 +93,6 @@ export const sCommand: Command = {
       return;
     }
 
-    if (videoMsg) {
-      const seconds = Number(videoMsg.seconds || 0);
-      if (seconds > 10) {
-        await sock.sendMessage(
-          remoteJid,
-          { text: "⚠️ El video es muy largo. Máximo 10 segundos para stickers." },
-          { quoted: msg as any }
-        );
-        return;
-      }
-    }
-
     const mediaFileLength = Number(
       videoMsg?.fileLength || imageMsg?.fileLength || targetSticker?.fileLength || 0
     );
@@ -165,11 +154,15 @@ export const sCommand: Command = {
         return;
       }
 
-      // CASO 2: Es un video -> Convertir a sticker animado
+      // CASO 2: Es un video -> Convertir a sticker animado (recorta hasta los primeros 10s)
       if (videoMsg) {
+        const sourceSeconds = Number(videoMsg.seconds || 0);
         const stream = await (downloadContentFromMessage as any)(videoMsg, "video");
         const mediaBuffer = await streamToBuffer(stream, AUDIO_STICKER_MAX_SOURCE_BYTES);
-        const stickerBuffer = await createAnimatedSticker(mediaBuffer);
+        const stickerBuffer = await createAnimatedSticker(
+          mediaBuffer,
+          sourceSeconds > 0 ? sourceSeconds : undefined
+        );
 
         await sock.sendMessage(
           remoteJid,
@@ -208,6 +201,14 @@ export const sCommand: Command = {
         await sock.sendMessage(
           remoteJid,
           { text: `⏳ ${error.message} Se te reembolsaron las fichas.` },
+          { quoted: msg as any }
+        );
+        return;
+      }
+      if (error instanceof AudioStickerError) {
+        await sock.sendMessage(
+          remoteJid,
+          { text: `⚠️ ${error.message} Se te reembolsaron las fichas.` },
           { quoted: msg as any }
         );
         return;

@@ -125,6 +125,8 @@ export async function handlePrefixCommand(ctx: MessageContext): Promise<boolean>
         quotedSenderProfile: ctx.quotedSenderProfile,
         contextInfo: ctx.contextInfo,
         quotedMsg: ctx.quotedMsg,
+        botDigits: ctx.botDigits,
+        botLidDigits: ctx.botLidDigits,
       });
       return true;
     } catch (cmdErr: any) {

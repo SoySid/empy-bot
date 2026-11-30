@@ -1,9 +1,11 @@
 import { Command, CommandContext } from "../types.js";
 import {
+  BOT_ASTRO_PROFILE,
   getSignFromDate,
   parseDateString,
   calculateNatalChart,
   getNatalChartReading,
+  isBotAstrologyTarget,
 } from "../../services/astrology.service.js";
 import { upsertUserFact } from "../../services/db/user.service.js";
 
@@ -11,9 +13,22 @@ export const cartaAstralCommand: Command = {
   name: "cartaastral",
   aliases: ["carta", "astral", "cartanatal"],
   description: "Calcula con precisión astronómica tus posiciones de Sol, Luna, Ascendente y planetas con interpretación de Empy.",
-  execute: async ({ sock, msg, remoteJid, args, senderProfile }: CommandContext) => {
+  execute: async ({ sock, msg, remoteJid, args, senderProfile, contextInfo, botDigits, botLidDigits }: CommandContext) => {
     if (msg.key) {
       await sock.sendMessage(remoteJid, { react: { text: "🌌", key: msg.key } }).catch(() => {});
+    }
+
+    if (isBotAstrologyTarget({ sock, contextInfo, args, botDigits, botLidDigits })) {
+      const botChart = calculateNatalChart(
+        BOT_ASTRO_PROFILE.year,
+        BOT_ASTRO_PROFILE.month,
+        BOT_ASTRO_PROFILE.day,
+        undefined,
+        BOT_ASTRO_PROFILE.city
+      );
+      const reading = await getNatalChartReading(botChart, BOT_ASTRO_PROFILE.name);
+      await sock.sendMessage(remoteJid, { text: reading }, { quoted: msg as any });
+      return;
     }
 
     const userJid = senderProfile?.jid || msg.key?.participant || remoteJid;

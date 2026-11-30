@@ -12,6 +12,8 @@ export interface CommandContext {
   quotedSenderProfile?: UserProfileWithFacts;
   contextInfo?: proto.IContextInfo | null;
   quotedMsg?: proto.IMessage | null;
+  botDigits?: string;
+  botLidDigits?: string;
 }
 
 export interface Command {

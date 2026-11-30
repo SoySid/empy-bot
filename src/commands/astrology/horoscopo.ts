@@ -1,9 +1,11 @@
 import { Command, CommandContext } from "../types.js";
 import {
+  BOT_ASTRO_PROFILE,
   normalizeSignName,
   getSignFromDate,
   parseDateString,
   getDailyHoroscope,
+  isBotAstrologyTarget,
 } from "../../services/astrology.service.js";
 import {
   resolveOrRegisterUser,
@@ -30,7 +32,7 @@ export const horoscopoCommand: Command = {
   name: "horoscopo",
   aliases: ["horoscope", "signo", "mihoroscopo"],
   description: "Muestra tu predicción astral del día (amor, plata, ánimo y alerta roja) según el zodíaco de Empy.",
-  execute: async ({ sock, msg, remoteJid, args, senderProfile, contextInfo }: CommandContext) => {
+  execute: async ({ sock, msg, remoteJid, args, senderProfile, contextInfo, botDigits, botLidDigits }: CommandContext) => {
     if (msg.key) {
       await sock.sendMessage(remoteJid, { react: { text: "🔮", key: msg.key } }).catch(() => {});
     }
@@ -38,9 +40,15 @@ export const horoscopoCommand: Command = {
     let targetSign: string | null = null;
     let targetName = senderProfile?.primaryName || "Che";
 
+    // 0. Si consultan por Empy directamente (@Empy, "empy" o respondiendo a Empy)
+    if (isBotAstrologyTarget({ sock, contextInfo, args, botDigits, botLidDigits })) {
+      targetName = BOT_ASTRO_PROFILE.name;
+      targetSign = BOT_ASTRO_PROFILE.sign;
+    }
+
     // 1. Caso A: Si se mencionó a un usuario, buscar el signo de ese usuario
     const mentionedJid = contextInfo?.mentionedJid?.[0] || contextInfo?.participant;
-    if (mentionedJid && (!args[0] || args[0].startsWith("@"))) {
+    if (!targetSign && mentionedJid && (!args[0] || args[0].startsWith("@"))) {
       const targetUser = await resolveOrRegisterUser(mentionedJid);
       targetName = targetUser.primaryName;
       targetSign = extractUserSignFromFacts(targetUser.facts);
