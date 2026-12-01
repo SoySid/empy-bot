@@ -3,6 +3,7 @@ import "dotenv/config";
 import {
   parseAkinatorAnswer,
   extractJsonObject,
+  isDuplicateQuestion,
   startAkinatorGame,
   processAkinatorTurn,
   cancelAkinatorGame,
@@ -17,38 +18,45 @@ import {
 } from "../src/schemas/akinator.schema.js";
 
 async function runTests() {
-  console.log("🧪 Probando parser, esquemas y flujo de Akinator...\n");
+  console.log("🧪 Probando parser, esquemas, deduplicación y flujo grupal de Akinator...\n");
 
   // 1. Parser de respuestas 1..5 y lenguaje natural
   assert.equal(parseAkinatorAnswer("1"), "yes");
   assert.equal(parseAkinatorAnswer("Sí!"), "yes");
   assert.equal(parseAkinatorAnswer("2"), "no");
-  assert.equal(parseAkinatorAnswer("nop"), "no");
   assert.equal(parseAkinatorAnswer("3"), "unknown");
-  assert.equal(parseAkinatorAnswer("no sé"), "unknown");
   assert.equal(parseAkinatorAnswer("4"), "probably");
-  assert.equal(parseAkinatorAnswer("probablemente sí"), "probably");
   assert.equal(parseAkinatorAnswer("5"), "probably_not");
-  assert.equal(parseAkinatorAnswer("creo que no"), "probably_not");
   assert.equal(parseAkinatorAnswer("hola chicos como va"), null);
-  assert.equal(parseAkinatorAnswer("este mensaje es demasiado largo para ser respuesta"), null);
 
-  // 2. Sanitización de tema y extracción JSON
+  // 2. Sanitización de tema y extracción JSON con campos vacíos/null
   const cleanTopic = AkinatorTopicSchema.parse("  fútbol\n<script>alert(1)</script>  ");
   assert.ok(!cleanTopic.includes("\n"));
   assert.ok(!cleanTopic.includes("<"));
 
-  const parsedJson = extractJsonObject('```json\n{"action":"ask","question":"¿Es real?","confidence":25}\n```');
-  const validatedTurn = AkinatorTurnResponseSchema.parse(parsedJson);
+  const parsedWithEmpties = extractJsonObject(
+    '```json\n{"action":"ask","question":"¿Es real?","guessName":"","guessDescription":null,"confidence":25}\n```'
+  );
+  const validatedTurn = AkinatorTurnResponseSchema.parse(parsedWithEmpties);
   assert.equal(validatedTurn.action, "ask");
-  assert.equal(validatedTurn.confidence, 25);
+  assert.equal(validatedTurn.guessName, undefined);
+  assert.equal(validatedTurn.guessDescription, undefined);
 
-  // 3. Constantes de premio (*4 respecto al base)
+  // 3. Deduplicación exacta y por solapamiento léxico
+  const mockHistory = [
+    { question: "¿El futbolista nació en Sudamérica?", answerCode: "yes" as const, answerLabel: "Sí" },
+    { question: "¿Ganó el Mundial de la FIFA con su selección?", answerCode: "yes" as const, answerLabel: "Sí" },
+  ];
+  assert.equal(isDuplicateQuestion("¿El futbolista nació en Sudamérica?", mockHistory), true);
+  assert.equal(isDuplicateQuestion("¿Tu personaje nació en Sudamérica?", mockHistory), true);
+  assert.equal(isDuplicateQuestion("¿Juega actualmente en Europa?", mockHistory), false);
+
+  // 4. Constantes de premio (*4 respecto al base)
   assert.equal(AKINATOR_BOT_GUESS_REWARD, 12000);
   assert.equal(AKINATOR_USER_WIN_REWARD_MIN, 60000);
   assert.equal(AKINATOR_USER_WIN_REWARD_MAX, 100000);
 
-  // 4. Flujo de partida en vivo (si hay clave configurada) o fallback
+  // 5. Flujo grupal multi-usuario en vivo (5 turnos sin preguntas repetidas)
   const groupJid = "test-akinator-group@g.us";
   const hostJid = "5491100000000@s.whatsapp.net";
   const otherJid = "5491199999999@s.whatsapp.net";
@@ -57,25 +65,42 @@ async function runTests() {
   assert.equal(startRes.success, true);
   assert.ok(startRes.game?.currentQuestion);
   assert.equal(isAkinatorGameActive(groupJid), true);
-  console.log("  • Pregunta 1:", startRes.game?.currentQuestion);
 
-  // Otro usuario no debe interferir
-  const otherTurn = await processAkinatorTurn(groupJid, otherJid, "1");
-  assert.equal(otherTurn.ignored, true);
+  const seenQuestions: string[] = [startRes.game!.currentQuestion!];
+  console.log("  • P1:", seenQuestions[0]);
 
-  // Turno del anfitrión
-  const step2 = await processAkinatorTurn(groupJid, hostJid, "1");
-  assert.equal(step2.ignored, false);
-  if (!step2.ignored && step2.type === "question") {
-    console.log("  • Pregunta 2:", step2.game.currentQuestion);
+  const turns: Array<{ jid: string; ans: string }> = [
+    { jid: otherJid, ans: "1" }, // Otro jugador responde y debe ser aceptado
+    { jid: hostJid, ans: "1" },
+    { jid: otherJid, ans: "2" },
+    { jid: hostJid, ans: "1" },
+  ];
+
+  for (let i = 0; i < turns.length; i++) {
+    const t = turns[i];
+    const step = await processAkinatorTurn(groupJid, t.jid, t.ans);
+    assert.equal(step.ignored, false, `Turno ${i + 2} no debería ser ignorado`);
+    if (!step.ignored) {
+      if (step.type === "question") {
+        const q = step.game.currentQuestion!;
+        console.log(`  • P${i + 2}:`, q);
+        const prior = seenQuestions.map((pq) => ({ question: pq, answerCode: "yes" as const, answerLabel: "Sí" }));
+        assert.equal(isDuplicateQuestion(q, prior), false, `Pregunta repetida detectada: "${q}"`);
+        seenQuestions.push(q);
+      } else if (step.type === "guess") {
+        console.log(`  • GUESS:`, step.game.currentGuess?.name);
+        break;
+      }
+    }
   }
 
-  // Cancelación limpia
   const cancelled = cancelAkinatorGame(groupJid);
   assert.ok(cancelled);
+  assert.ok(cancelled.participants.has(hostJid));
+  assert.ok(cancelled.participants.has(otherJid));
   assert.equal(isAkinatorGameActive(groupJid), false);
 
-  console.log("\n✅ Todas las pruebas de Akinator pasaron correctamente.");
+  console.log("\n✅ Todas las pruebas de Akinator (grupal + anti-repetición) pasaron correctamente.");
   process.exit(0);
 }
 

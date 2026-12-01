@@ -7,16 +7,28 @@ import {
   isAkinatorGameActive,
   ActiveAkinatorGame,
   AkinatorStepResult,
+  AkinatorPayoutEntry,
   AKINATOR_MAX_QUESTIONS,
 } from "../../services/games/akinator.service.js";
 import { checkGameCooldown, setGameCooldown } from "../../services/games/game-cooldown.service.js";
-import { isBotOwner } from "../../services/admin-economy.service.js";
 
-function formatMention(senderProfile: any, fallbackJid: string): string {
-  const digits =
-    senderProfile?.phone ||
-    (senderProfile?.jid ? senderProfile.jid.split("@")[0].split(":")[0] : fallbackJid.split("@")[0].split(":")[0]);
-  return digits ? `@${digits}` : `@${senderProfile?.primaryName || "Jugador"}`;
+function formatJidMention(jid: string): string {
+  const digits = jid.split("@")[0].split(":")[0];
+  return digits ? `@${digits}` : "@Jugador";
+}
+
+function formatPayoutLines(payouts: AkinatorPayoutEntry[]): string {
+  if (payouts.length === 1) {
+    const p = payouts[0];
+    const balLine =
+      p.newBalance !== undefined
+        ? `\n• *Tu saldo actual:* *$${p.newBalance.toLocaleString("es-AR")}* fichas`
+        : "";
+    return `• *Premio cobrado:* +*$${p.amount.toLocaleString("es-AR")}* fichas${balLine}`;
+  }
+  return payouts
+    .map((p) => `• ${formatJidMention(p.jid)}: +*$${p.amount.toLocaleString("es-AR")}* fichas`)
+    .join("\n");
 }
 
 export function formatAkinatorQuestionText(game: ActiveAkinatorGame): string {
@@ -26,7 +38,7 @@ export function formatAkinatorQuestionText(game: ActiveAkinatorGame): string {
     `❓ *${game.currentQuestion}*\n\n` +
     `1️⃣ Sí · 2️⃣ No · 3️⃣ No sé\n` +
     `4️⃣ Probablemente sí · 5️⃣ Probablemente no\n` +
-    `_Respondé directo en el chat (solo ${game.hostName}) o usá \`!aki cancelar\`._`
+    `_Respondan directo en el chat o usen \`!aki cancelar\`._`
   );
 }
 
@@ -34,12 +46,9 @@ export async function dispatchAkinatorStepResult(
   sock: any,
   remoteJid: string,
   msg: any,
-  senderProfile: any,
+  _senderProfile: any,
   res: Exclude<AkinatorStepResult, { ignored: true }>
 ): Promise<void> {
-  const hostJid = res.game.hostJid;
-  const mention = formatMention(senderProfile, hostJid);
-
   if (res.type === "question") {
     await sock.sendMessage(
       remoteJid,
@@ -54,7 +63,7 @@ export async function dispatchAkinatorStepResult(
     const descLine = guess.description ? `\n_${guess.description}_` : "";
     const text =
       `🔮 *¡CREO QUE LO TENGO!* (Pregunta ${res.game.questionCount}/${AKINATOR_MAX_QUESTIONS})\n\n` +
-      `¿Tu personaje es *${guess.name}*?${descLine}\n\n` +
+      `¿El personaje es *${guess.name}*?${descLine}\n\n` +
       `1️⃣ Sí, adivinaste\n` +
       `2️⃣ No, le erraste`;
 
@@ -64,34 +73,29 @@ export async function dispatchAkinatorStepResult(
 
   if (res.type === "ask_reveal") {
     const text =
-      `🤯 *¡ME GANASTE!* (${res.game.questionCount} preguntas y ${res.game.wrongGuessCount} intentos fallidos)\n\n` +
-      `${mention}, escribime en el chat *en qué personaje estabas pensando* para validar la ronda y cobrar tu premio.`;
+      `🤯 *¡ME GANARON!* (${res.game.questionCount} preguntas y ${res.game.wrongGuessCount} intentos fallidos)\n\n` +
+      `Escriban en el chat *en qué personaje estaban pensando* para validar la ronda y cobrar el premio.`;
 
-    await sock.sendMessage(
-      remoteJid,
-      { text, mentions: [hostJid] },
-      { quoted: msg as any }
-    );
+    await sock.sendMessage(remoteJid, { text }, { quoted: msg as any });
     return;
   }
 
   if (res.type === "bot_won") {
     setGameCooldown(remoteJid);
-    const guessName = res.game.currentGuess?.name || "tu personaje";
+    const guessName = res.game.currentGuess?.name || "el personaje";
+    const mentions = res.payouts.map((p) => p.jid);
     const rewardBlock =
-      res.reward > 0
-        ? `• *Bonus de ronda:* +*$${res.reward.toLocaleString("es-AR")}* fichas\n` +
-          `• *Tu saldo actual:* *$${res.newBalance?.toLocaleString("es-AR")}* fichas`
+      res.payouts.length > 0
+        ? formatPayoutLines(res.payouts)
         : `• *Sin fichas:* Adiviné demasiado rápido (<5 preguntas).`;
 
     const text =
       `🧞 *¡ADIVINÉ!* Era *${guessName}* en *${res.game.questionCount}* preguntas.\n\n` +
-      `👤 *Jugador:* ${mention}\n` +
       rewardBlock;
 
     await sock.sendMessage(
       remoteJid,
-      { text, mentions: [hostJid] },
+      { text, mentions },
       { quoted: msg as any }
     );
     return;
@@ -99,29 +103,29 @@ export async function dispatchAkinatorStepResult(
 
   if (res.type === "user_won") {
     setGameCooldown(remoteJid);
+    const mentions = res.payouts.map((p) => p.jid);
     let outcomeBlock = "";
     if (!res.coherent) {
       outcomeBlock =
         `⚠️ *Sin premio:* ${res.comment}\n` +
-        `_Si jugás con respuestas coherentes la próxima te llevás el pozo._`;
-    } else if (res.onCooldown) {
+        `_Si juegan con respuestas coherentes la próxima se llevan el pozo._`;
+    } else if (res.allOnCooldown) {
       outcomeBlock =
-        `⏳ *Enfriamiento personal de premio:* Ya cobraste una victoria hace menos de 5 minutos.\n` +
+        `⏳ *Enfriamiento personal de premio:* Ya cobraron una victoria hace menos de 5 minutos.\n` +
         `💬 _${res.comment}_`;
     } else {
       outcomeBlock =
         `💬 _${res.comment}_\n` +
-        `• *Premio cobrado:* +*$${res.reward.toLocaleString("es-AR")}* fichas\n` +
-        `• *Tu saldo actual:* *$${res.newBalance?.toLocaleString("es-AR")}* fichas`;
+        formatPayoutLines(res.payouts);
     }
 
     const text =
-      `🏆 *¡DERROTASTE A AKINATOR!* ${mention} pensó en *${res.characterName}*.\n\n` +
+      `🏆 *¡DERROTARON A AKINATOR!* El personaje era *${res.characterName}*.\n\n` +
       outcomeBlock;
 
     await sock.sendMessage(
       remoteJid,
-      { text, mentions: [hostJid] },
+      { text, mentions },
       { quoted: msg as any }
     );
   }
@@ -130,7 +134,7 @@ export async function dispatchAkinatorStepResult(
 export const akinatorCommand: Command = {
   name: "akinator",
   aliases: ["aki", "genio"],
-  description: "Juega al Akinator contra Empy-Bot (!akinator [tema] | !aki cancelar).",
+  description: "Juega al Akinator grupal contra Empy-Bot (!akinator [tema] | !aki cancelar).",
   execute: async ({ sock, remoteJid, msg, args, cleanText, senderProfile }: CommandContext) => {
     const senderJid = senderProfile?.jid || msg.key?.participant || remoteJid;
     const senderName = senderProfile?.primaryName || senderProfile?.phone || "Jugador";
@@ -147,19 +151,6 @@ export const akinatorCommand: Command = {
         return;
       }
 
-      const canCancel =
-        existing.hostJid === senderJid ||
-        isBotOwner(senderProfile, senderJid);
-
-      if (!canCancel) {
-        await sock.sendMessage(
-          remoteJid,
-          { text: `Solo *${existing.hostName}* (o el admin del bot) puede cancelar esta partida de Akinator.` },
-          { quoted: msg as any }
-        );
-        return;
-      }
-
       cancelAkinatorGame(remoteJid);
       setGameCooldown(remoteJid, 30 * 1000);
       await sock.sendMessage(
@@ -170,15 +161,12 @@ export const akinatorCommand: Command = {
       return;
     }
 
-    // Permitir responder mediante "!aki 1", "!aki si", etc. si la partida es del mismo usuario
+    // Permitir responder mediante "!aki 1", "!aki si", etc. a cualquier participante
     if (args.length > 0 && isAkinatorGameActive(remoteJid)) {
-      const existing = getActiveAkinatorGame(remoteJid);
-      if (existing && existing.hostJid === senderJid) {
-        const stepRes = await processAkinatorTurn(remoteJid, senderJid, cleanText);
-        if (!stepRes.ignored) {
-          await dispatchAkinatorStepResult(sock, remoteJid, msg, senderProfile, stepRes);
-          return;
-        }
+      const stepRes = await processAkinatorTurn(remoteJid, senderJid, cleanText);
+      if (!stepRes.ignored) {
+        await dispatchAkinatorStepResult(sock, remoteJid, msg, senderProfile, stepRes);
+        return;
       }
     }
 
@@ -196,7 +184,7 @@ export const akinatorCommand: Command = {
       setGameCooldown(remoteJid);
       await sock
         .sendMessage(remoteJid, {
-          text: `⏱️ *Akinator cancelado por inactividad.* ${game.hostName} dejó pasar demasiado tiempo sin responder.`,
+          text: `⏱️ *Akinator cancelado por inactividad.* Pasaron 90s sin respuesta (${game.questionCount} preguntas jugadas).`,
         })
         .catch(() => {});
     };
@@ -212,7 +200,7 @@ export const akinatorCommand: Command = {
     }
 
     const intro =
-      `🧠 *Pensá en un personaje* (real o ficticio) y yo voy a intentar adivinarlo.\n\n` +
+      `🧠 *Piensen en un personaje* (real o ficticio) y voy a intentar adivinarlo.\n\n` +
       formatAkinatorQuestionText(startRes.game);
 
     await sock.sendMessage(remoteJid, { text: intro }, { quoted: msg as any });

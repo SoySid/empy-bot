@@ -1,5 +1,16 @@
 import { z } from "zod";
 
+const optionalCleanString = (maxLen: number) =>
+  z
+    .string()
+    .nullable()
+    .optional()
+    .transform((val) => {
+      if (typeof val !== "string") return undefined;
+      const trimmed = val.trim();
+      return trimmed.length > 0 ? trimmed.slice(0, maxLen) : undefined;
+    });
+
 export const AkinatorTopicSchema = z
   .string()
   .trim()
@@ -16,9 +27,15 @@ export const AkinatorRevealSchema = z
 
 export const AkinatorTurnResponseSchema = z.object({
   action: z.enum(["ask", "guess"]),
-  question: z.string().trim().min(4).max(220).optional(),
-  guessName: z.string().trim().min(1).max(100).optional(),
-  guessDescription: z.string().trim().min(4).max(180).optional(),
+  question: optionalCleanString(220),
+  guessName: optionalCleanString(100),
+  guessDescription: optionalCleanString(180),
+  topCandidates: z
+    .array(z.string().trim().min(1).max(80))
+    .max(5)
+    .nullable()
+    .optional()
+    .transform((arr) => (Array.isArray(arr) ? arr : undefined)),
   confidence: z.coerce.number().min(0).max(100),
 });
 
