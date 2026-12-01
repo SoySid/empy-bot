@@ -559,17 +559,18 @@ async function convertBufferToMp3(inputBuffer: Buffer, ext = "m4a"): Promise<Buf
   if (!fs.existsSync(TEMP_DIR)) {
     fs.mkdirSync(TEMP_DIR, { recursive: true });
   }
-  const safeExt = ext === "webm" ? "webm" : ext === "mp4" ? "mp4" : "m4a";
+  const isMp4Container =
+    inputBuffer.length >= 8 && inputBuffer.subarray(4, 8).toString("ascii") === "ftyp";
+  const safeExt = !isMp4Container ? "webm" : ext === "mp4" ? "mp4" : "m4a";
   const id = `aud_conv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const inPath = path.join(TEMP_DIR, `${id}.${safeExt}`);
   const outPath = path.join(TEMP_DIR, `${id}_out.m4a`);
 
   try {
     fs.writeFileSync(inPath, inputBuffer);
-    const codecArgs =
-      safeExt === "webm"
-        ? ["-c:a", "aac", "-b:a", "128k"]
-        : ["-c:a", "copy"];
+    const codecArgs = isMp4Container
+      ? ["-c:a", "copy"]
+      : ["-c:a", "aac", "-b:a", "128k"];
     await execFileAsync(
       FFMPEG_PATH,
       ["-y", "-nostdin", "-loglevel", "error", "-i", inPath, "-vn", ...codecArgs, "-movflags", "+faststart", "-f", "ipod", outPath],
@@ -631,7 +632,7 @@ async function getYouTubeVisitorData(forceRefresh = false): Promise<string> {
           },
         },
       },
-      { timeout: 5000 }
+      { timeout: 2500 }
     );
     const visitor = res.data?.responseContext?.visitorData;
     if (typeof visitor === "string" && visitor.length > 5) {
@@ -733,7 +734,7 @@ async function downloadYouTubeInnerTube(
             "Content-Type": "application/json",
             ...(client.name === "VISIONOS" && visitorData ? { "X-Goog-Visitor-Id": visitorData } : {}),
           },
-          timeout: 4500,
+          timeout: 3000,
         }
       );
 
@@ -746,6 +747,11 @@ async function downloadYouTubeInnerTube(
           type: mediaType,
           errorNotice: "❌ El video es privado y no se puede descargar.",
         };
+      }
+
+      if (playStatus === "LOGIN_REQUIRED" && /bot|sign in|confirm/i.test(playReason)) {
+        innerTubeErrors.push(`${client.name}:BOT_BLOCKED`);
+        break;
       }
 
       if (playStatus === "LOGIN_REQUIRED" && /age|edad/i.test(playReason)) {
@@ -927,7 +933,7 @@ let ytdlAnonClientPromise: Promise<Ytdl> | null = null;
 
 async function getSharedPoTokenProvider(): Promise<PoTokenFn | null> {
   if (!sharedPoTokenProviderPromise) {
-    sharedPoTokenProviderPromise = createPoTokenProvider({ timeoutMs: 15000 }).catch((err: any) => {
+    sharedPoTokenProviderPromise = createPoTokenProvider({ timeoutMs: 6000 }).catch((err: any) => {
       console.warn("[Media Service] Falló inicialización de PO token provider:", err?.message || err);
       sharedPoTokenProviderPromise = null;
       return null;
@@ -943,7 +949,7 @@ async function mintPoTokenForVideo(videoId: string): Promise<string | null> {
     return await provider({
       contentBinding: videoId,
       client: Client.Mweb,
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(4000),
     });
   } catch {
     return null;
@@ -1016,7 +1022,7 @@ async function downloadYouTubeWithYtdlCore(
   const targetUrl = `https://www.youtube.com/watch?v=${videoId}`;
 
   const attemptWithClient = async (yt: Ytdl) => {
-    const info = await withTimeout(yt.getInfo(targetUrl), 18000, "ytdl-core getInfo timeout");
+    const info = await withTimeout(yt.getInfo(targetUrl), 8000, "ytdl-core getInfo timeout");
     const title = info.videoDetails.title || defaultCaption || "YouTube Media";
 
     if (audioOnly) {
@@ -1098,7 +1104,8 @@ async function downloadYouTubeWithYtdlCore(
     const yt = await getYtdlClient(true);
     return await attemptWithClient(yt);
   } catch (err: any) {
-    if (err?.code === "AUTH_FAILED" || err?.code === "INVALID_ARGUMENT") {
+    const errMsg = String(err?.message || err || "");
+    if ((err?.code === "AUTH_FAILED" || err?.code === "INVALID_ARGUMENT") && !/Sign in|not a bot|403/i.test(errMsg)) {
       ytdlAuthClientPromise = null;
       try {
         const anonYt = await getYtdlClient(false);
@@ -1158,7 +1165,6 @@ async function runYtDlpYouTubeAttempt(options: {
     "--http-chunk-size", "5M",
     "--buffer-size", "16M",
     "--js-runtimes", "node",
-    "--remote-components", "ejs:github",
     "--extractor-args", extractorArgs,
     "--print", "after_move:%(title)s",
     "-o", outPattern,
@@ -1179,7 +1185,7 @@ async function runYtDlpYouTubeAttempt(options: {
   args.push("--", target);
 
   try {
-    const { stdout } = await execFileAsync(binaryPath, args, { timeout: 45000 });
+    const { stdout } = await execFileAsync(binaryPath, args, { timeout: 25000 });
     const files = fs.readdirSync(TEMP_DIR).filter((f) => f.startsWith(filePrefix));
     if (files.length === 0) return {};
 
@@ -1253,16 +1259,71 @@ async function resolveYouTubeOEmbedQuery(videoId: string): Promise<{ query: stri
   }
 }
 
+let cachedScClientId = "";
+let cachedScClientIdExpiry = 0;
+
+async function getSoundCloudClientId(): Promise<string> {
+  if (cachedScClientId && Date.now() < cachedScClientIdExpiry) {
+    return cachedScClientId;
+  }
+  try {
+    const home = await axios.get("https://soundcloud.com", {
+      timeout: 5000,
+      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+    });
+    const scriptUrls = (String(home.data).match(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js/g) || []).slice(-3);
+    for (const su of scriptUrls.reverse()) {
+      try {
+        const js = await axios.get(su, { timeout: 5000 });
+        const m = String(js.data).match(/client_id\s*:\s*"([a-zA-Z0-9]{20,40})"/);
+        if (m?.[1]) {
+          cachedScClientId = m[1];
+          cachedScClientIdExpiry = Date.now() + 6 * 60 * 60 * 1000;
+          return cachedScClientId;
+        }
+      } catch {}
+    }
+  } catch {}
+  return "";
+}
+
+async function resolveSoundCloudDirectUrl(searchQuery: string): Promise<{ url: string; title?: string } | null> {
+  const clientId = await getSoundCloudClientId();
+  if (!clientId) return null;
+
+  try {
+    const res = await axios.get("https://api-v2.soundcloud.com/search/tracks", {
+      params: { q: searchQuery, client_id: clientId, limit: 8 },
+      timeout: 5000,
+      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+    });
+    const tracks: any[] = Array.isArray(res.data?.collection) ? res.data.collection : [];
+    const fullTrack =
+      tracks.find((tr) => tr?.permalink_url && tr.policy !== "SNIP" && tr.duration > 45000 && tr.duration < 900000) ||
+      tracks.find((tr) => tr?.permalink_url && tr.policy !== "SNIP" && tr.duration < 900000);
+
+    if (fullTrack?.permalink_url && isSafePublicUrl(fullTrack.permalink_url)) {
+      return { url: fullTrack.permalink_url, title: fullTrack.title };
+    }
+  } catch (err: any) {
+    if (err?.response?.status === 401 || err?.response?.status === 403) {
+      cachedScClientId = "";
+      cachedScClientIdExpiry = 0;
+    }
+  }
+  return null;
+}
+
 async function runSoundCloudSearchAttempt(
   binaryPath: string,
   searchQuery: string,
-  filterFullTrack: boolean,
+  directUrl?: string,
   displayTitle?: string,
   defaultCaption?: string
 ): Promise<MediaDownloadResult | null> {
   const filePrefix = `sc_aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const outPattern = path.join(TEMP_DIR, `${filePrefix}.%(ext)s`);
-  const target = `${filterFullTrack ? "scsearch5" : "scsearch1"}:${searchQuery}`;
+  const target = directUrl || `scsearch1:${searchQuery}`;
 
   const args = [
     "-4",
@@ -1271,10 +1332,13 @@ async function runSoundCloudSearchAttempt(
     "-N", "4",
     "-f", "ba[ext=mp3]/ba[ext=m4a]/ba",
     "--max-downloads", "1",
-    ...(filterFullTrack ? ["--match-filter", "duration > 45 & duration < 900"] : ["--match-filter", "duration < 900"]),
     "--print", "after_move:%(title)s",
     "-o", outPattern,
   ];
+
+  if (!directUrl) {
+    args.push("--match-filter", "duration < 900");
+  }
 
   if (FFMPEG_PATH && fs.existsSync(FFMPEG_PATH)) {
     if (process.platform !== "win32") {
@@ -1287,10 +1351,9 @@ async function runSoundCloudSearchAttempt(
 
   let stdout = "";
   try {
-    const execRes = await execFileAsync(binaryPath, args, { timeout: 65000 });
+    const execRes = await execFileAsync(binaryPath, args, { timeout: 30000 });
     stdout = execRes.stdout || "";
   } catch (err: any) {
-    // yt-dlp con --max-downloads 1 puede retornar exit code 101 tras descargar el primer archivo válido
     stdout = (err?.stdout || "").toString();
   }
 
@@ -1349,11 +1412,20 @@ async function downloadAudioViaSoundCloudFallback(
     return null;
   }
 
-  console.log(`[Media Service] YouTube bloqueado; buscando audio alternativo en SoundCloud para: "${searchQuery}"`);
-  const fullTrack = await runSoundCloudSearchAttempt(binaryPath, searchQuery, true, displayTitle, defaultCaption);
-  if (fullTrack) return fullTrack;
+  console.log(`[Media Service] Buscando audio alternativo en SoundCloud para: "${searchQuery}"`);
+  const resolved = await resolveSoundCloudDirectUrl(searchQuery);
+  if (resolved) {
+    const directRes = await runSoundCloudSearchAttempt(
+      binaryPath,
+      searchQuery,
+      resolved.url,
+      displayTitle || resolved.title,
+      defaultCaption
+    );
+    if (directRes) return directRes;
+  }
 
-  return await runSoundCloudSearchAttempt(binaryPath, searchQuery, false, displayTitle, defaultCaption);
+  return await runSoundCloudSearchAttempt(binaryPath, searchQuery, undefined, displayTitle, defaultCaption);
 }
 
 async function downloadYouTubeWithYtDlp(
@@ -1403,6 +1475,14 @@ async function downloadYouTubeWithYtDlp(
   const target = ytId ? `https://www.youtube.com/watch?v=${ytId}` : isUrl ? trimmed : `ytsearch1:${trimmed}`;
   const cookiesPath = ensureCookiesFile();
   const useCookies = hasUsableYouTubeCookies(cookiesPath);
+  const hasProxy = getYtDlpProxyArgs().length > 0;
+
+  // Si YouTube ya rechazó ytdl-core + InnerTube en modo audio sin cookies ni proxy,
+  // saltamos directo a SoundCloud para no gastar 30-50s contra el bot-wall de YouTube.
+  if (audioOnly && ytId && !useCookies && !hasProxy) {
+    const scEarly = await downloadAudioViaSoundCloudFallback(trimmed, ytId, binaryPath, defaultCaption);
+    if (scEarly) return scEarly;
+  }
 
   let attempt = await runYtDlpYouTubeAttempt({
     binaryPath,
