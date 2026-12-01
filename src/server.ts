@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import crypto from "node:crypto";
 import { z } from "zod";
 import { clearAuthFromDb } from "./services/db/auth-sync.service.js";
+import { renderAdminLoginHtml, renderAdminDashboardHtml } from "./views/admin-panel.view.js";
 
 export interface BotController {
   suspend: () => Promise<void>;
@@ -25,7 +26,11 @@ interface ServerState {
   userPhone?: string;
   userName?: string;
   qrCode?: string;
+  qrGeneratedAt?: Date;
   lastConnectedAt?: Date;
+  waVersion?: string;
+  lastDisconnectCode?: number;
+  lastDisconnectReason?: string;
 }
 
 const state: ServerState = {
@@ -48,15 +53,6 @@ function formatUptime(seconds: number): string {
   if (m > 0) parts.push(`${m}m`);
   parts.push(`${s}s`);
   return parts.join(" ");
-}
-
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }
 
 function isConstantTimeMatch(provided: string, expected: string): boolean {
@@ -214,7 +210,7 @@ const STATIC_MIME_TYPES: Record<string, string> = {
 };
 
 interface SecurityHeaderOptions {
-  allowInlineScripts?: boolean;
+  allowQrCdn?: boolean;
   isHttps?: boolean;
   noStore?: boolean;
 }
@@ -229,8 +225,8 @@ function setSecurityHeaders(
   contentType: string,
   options: SecurityHeaderOptions = {}
 ) {
-  const scriptSrc = options.allowInlineScripts
-    ? "'self' 'unsafe-inline' https://cdnjs.cloudflare.com"
+  const scriptSrc = options.allowQrCdn
+    ? "'self' https://cdnjs.cloudflare.com"
     : "'self'";
 
   res.setHeader("Content-Type", contentType);
@@ -449,8 +445,13 @@ export function startHttpServer(port = Number(process.env.PORT) || 3000): http.S
           isConnected: state.isConnected,
           isSuspended: state.isSuspended,
           qrCode: !state.isSuspended ? state.qrCode : undefined,
+          qrGeneratedAt: !state.isSuspended && state.qrGeneratedAt ? state.qrGeneratedAt.toISOString() : undefined,
+          lastConnectedAt: state.lastConnectedAt ? state.lastConnectedAt.toISOString() : undefined,
           userPhone: state.userPhone,
           userName: state.userName,
+          waVersion: state.waVersion,
+          lastDisconnectCode: state.lastDisconnectCode,
+          lastDisconnectReason: state.lastDisconnectReason,
           uptime: formatUptime(process.uptime()),
           uptimeSeconds: Math.floor(process.uptime()),
           heapMb: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
@@ -536,556 +537,14 @@ export function startHttpServer(port = Number(process.env.PORT) || 3000): http.S
 
     // 8. Panel de Control Web y Visor de QR
     if (pathname === "/admin" || pathname === "/qr") {
-      setSecurityHeaders(res, "text/html; charset=utf-8", { allowInlineScripts: true, isHttps, noStore: true });
-      res.writeHead(200);
-
       const isAuthorized = checkAdminAuth(req, parsedUrl);
-      const safeHost = escapeHtml(host);
-
-      if (!isAuthorized) {
-        // Pantalla de Login limpia y protegida
-        const loginHtml = `<!DOCTYPE html>
-<html lang="es">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Empy Bot - Acceso Administrador</title>
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-      background: #090d16;
-      color: #f1f5f9;
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      min-height: 100vh;
-      padding: 20px;
-    }
-    .card {
-      background: #111827;
-      border: 1px solid #1f293d;
-      border-radius: 16px;
-      padding: 32px 28px;
-      max-width: 400px;
-      width: 100%;
-      text-align: center;
-      box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5);
-    }
-    .logo {
-      font-size: 38px;
-      margin-bottom: 12px;
-    }
-    h1 {
-      font-size: 22px;
-      font-weight: 700;
-      letter-spacing: -0.5px;
-      margin-bottom: 8px;
-    }
-    p {
-      color: #94a3b8;
-      font-size: 14px;
-      margin-bottom: 24px;
-      line-height: 1.4;
-    }
-    .input-group {
-      margin-bottom: 16px;
-      text-align: left;
-    }
-    label {
-      display: block;
-      font-size: 12px;
-      font-weight: 600;
-      color: #cbd5e1;
-      margin-bottom: 6px;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-    }
-    input[type="password"] {
-      width: 100%;
-      padding: 12px 14px;
-      background: #090d16;
-      border: 1px solid #334155;
-      border-radius: 8px;
-      color: #f8fafc;
-      font-size: 15px;
-      outline: none;
-      transition: border-color 0.2s;
-    }
-    input[type="password"]:focus {
-      border-color: #3b82f6;
-    }
-    .btn {
-      width: 100%;
-      padding: 12px;
-      border: none;
-      border-radius: 8px;
-      background: #2563eb;
-      color: #ffffff;
-      font-size: 15px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background 0.2s;
-    }
-    .btn:hover {
-      background: #1d4ed8;
-    }
-    .error {
-      background: rgba(239, 68, 68, 0.15);
-      border: 1px solid rgba(239, 68, 68, 0.3);
-      color: #fca5a5;
-      padding: 10px;
-      border-radius: 8px;
-      font-size: 13px;
-      margin-bottom: 16px;
-      display: none;
-    }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="logo">🤖</div>
-    <h1>Panel Empy Bot</h1>
-    <p>Ingresá la contraseña para gestionar el estado, vincular número o suspender el bot.</p>
-    
-    <div id="errorBox" class="error"></div>
-    
-    ${
-      !IS_ADMIN_AUTH_CONFIGURED
-        ? `<div class="error" style="display:block; background:rgba(239,68,68,0.15); color:#fca5a5; padding:12px; border-radius:8px; line-height:1.4;">
-            🔒 <strong>Panel administrativo deshabilitado.</strong><br>
-            Para habilitar la gestión web, configure la variable de entorno <code>ADMIN_PASSWORD</code>.
-          </div>`
-        : `<form id="loginForm" onsubmit="handleLogin(event)">
-      <div class="input-group">
-        <label for="password">Contraseña</label>
-        <input type="password" id="password" required autofocus placeholder="Contraseña de administrador">
-      </div>
-      <button type="submit" class="btn" id="submitBtn">Acceder</button>
-    </form>`
-    }
-  </div>
-
-  <script>
-    async function handleLogin(e) {
-      e.preventDefault();
-      const pwd = document.getElementById("password").value;
-      const errBox = document.getElementById("errorBox");
-      const btn = document.getElementById("submitBtn");
-      errBox.style.display = "none";
-      btn.disabled = true;
-      btn.innerText = "Verificando...";
-
-      try {
-        const res = await fetch("/api/login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ password: pwd })
-        });
-        const data = await res.json();
-        if (res.ok && data.success) {
-          window.location.reload();
-        } else {
-          errBox.innerText = data.error || "Contraseña inválida.";
-          errBox.style.display = "block";
-          btn.disabled = false;
-          btn.innerText = "Acceder";
-        }
-      } catch (err) {
-        errBox.innerText = "Error de conexión al servidor.";
-        errBox.style.display = "block";
-        btn.disabled = false;
-        btn.innerText = "Acceder";
-      }
-    }
-  </script>
-</body>
-</html>`;
-        res.end(loginHtml);
-        return;
-      }
-
-      // Panel de Control Administrador
-      const html = `<!DOCTYPE html>
-<html lang="es">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Empy Bot - Panel de Control</title>
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" integrity="sha512-CNgIRecGo7nphbeZ04Sc13ka07paqdeTu0WR1IM4kNcpmBAUSHSQX0FslNhTDadL4O5SAGapGt4FodqL8My0mA==" crossorigin="anonymous"></script>
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-      background: #090d16;
-      color: #f1f5f9;
-      margin: 0;
-      padding: 30px 16px;
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      min-height: 100vh;
-    }
-    .card {
-      background: #111827;
-      border: 1px solid #1f293d;
-      border-radius: 18px;
-      padding: 28px;
-      max-width: 520px;
-      width: 100%;
-      text-align: center;
-      box-shadow: 0 10px 30px -5px rgba(0, 0, 0, 0.4);
-    }
-    .header-bar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 16px;
-    }
-    .bot-title {
-      font-size: 20px;
-      font-weight: 700;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .logout-btn {
-      background: transparent;
-      border: 1px solid #334155;
-      color: #94a3b8;
-      padding: 6px 12px;
-      border-radius: 6px;
-      font-size: 12px;
-      cursor: pointer;
-      transition: all 0.2s;
-    }
-    .logout-btn:hover {
-      background: #1e293b;
-      color: #f8fafc;
-    }
-    .badge-status {
-      display: inline-block;
-      padding: 6px 16px;
-      border-radius: 9999px;
-      font-size: 14px;
-      font-weight: 600;
-      margin: 8px 0 20px;
-      transition: all 0.3s ease;
-    }
-    .badge-connected {
-      background: rgba(16, 185, 129, 0.12);
-      border: 1px solid #10b981;
-      color: #34d399;
-    }
-    .badge-suspended {
-      background: rgba(239, 68, 68, 0.12);
-      border: 1px solid #ef4444;
-      color: #f87171;
-    }
-    .badge-qr {
-      background: rgba(245, 158, 11, 0.12);
-      border: 1px solid #f59e0b;
-      color: #fbbf24;
-    }
-    .badge-offline {
-      background: rgba(100, 116, 139, 0.12);
-      border: 1px solid #64748b;
-      color: #94a3b8;
-    }
-
-    /* Acciones Rápidas */
-    .actions-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
-      margin-bottom: 24px;
-    }
-    .btn-action {
-      padding: 12px 14px;
-      border-radius: 10px;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-      border: none;
-      transition: all 0.2s;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-    }
-    .btn-suspend {
-      background: #dc2626;
-      color: #fff;
-    }
-    .btn-suspend:hover {
-      background: #b91c1c;
-    }
-    .btn-resume {
-      background: #10b981;
-      color: #fff;
-    }
-    .btn-resume:hover {
-      background: #059669;
-    }
-    .btn-unlink {
-      background: #334155;
-      color: #f1f5f9;
-      grid-column: span 2;
-    }
-    .btn-unlink:hover {
-      background: #475569;
-    }
-
-    /* Contenedor de Código QR */
-    #qrContainer {
-      background: #ffffff;
-      padding: 20px;
-      border-radius: 14px;
-      margin: 16px 0 24px;
-      display: none;
-      box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-    }
-    #qrContainer p {
-      color: #1f2937;
-      font-weight: 600;
-      font-size: 14px;
-      margin-bottom: 12px;
-    }
-    #qrContainer img {
-      display: block;
-      margin: 0 auto;
-      border-radius: 8px;
-    }
-    #qrContainer .qr-sub {
-      color: #6b7280;
-      font-size: 12px;
-      margin-top: 10px;
-    }
-
-    /* Grid de Métricas */
-    .info-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
-      text-align: left;
-      margin-bottom: 20px;
-    }
-    .info-box {
-      background: #090d16;
-      border: 1px solid #1e293b;
-      padding: 12px 14px;
-      border-radius: 10px;
-    }
-    .info-label {
-      font-size: 11px;
-      color: #94a3b8;
-      text-transform: uppercase;
-      font-weight: 700;
-      letter-spacing: 0.5px;
-    }
-    .info-value {
-      font-size: 14px;
-      font-weight: 600;
-      margin-top: 4px;
-      color: #e2e8f0;
-      word-break: break-all;
-    }
-
-    /* Nota informativa */
-    .note-box {
-      background: rgba(59, 130, 246, 0.08);
-      border: 1px solid rgba(59, 130, 246, 0.25);
-      color: #93c5fd;
-      padding: 12px 14px;
-      border-radius: 10px;
-      font-size: 12px;
-      line-height: 1.5;
-      text-align: left;
-    }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="header-bar">
-      <div class="bot-title">🤖 Empy Bot</div>
-      <button class="logout-btn" onclick="handleLogout()">Cerrar Sesión</button>
-    </div>
-
-    <div>
-      <span id="statusBadge" class="badge-status badge-offline">Cargando estado...</span>
-    </div>
-
-    <!-- Botones de Acción -->
-    <div class="actions-grid">
-      <button id="toggleBtn" class="btn-action btn-suspend" onclick="toggleBotPower()">
-        ⏸️ Apagar / Suspender Bot
-      </button>
-      <button class="btn-action btn-unlink" onclick="handleUnlink()">
-        🔄 Desvincular / Cambiar Número
-      </button>
-    </div>
-
-    <!-- Contenedor QR dinámico -->
-    <div id="qrContainer">
-      <p>Escaneá este código QR con WhatsApp</p>
-      <div id="qrBox" style="display: flex; justify-content: center; margin: 14px 0; background: #ffffff; padding: 10px; border-radius: 8px; width: fit-content; margin-left: auto; margin-right: auto;"></div>
-      <div class="qr-sub">WhatsApp > Dispositivos vinculados > Vincular un dispositivo</div>
-    </div>
-
-    <!-- Métricas -->
-    <div class="info-grid">
-      <div class="info-box">
-        <div class="info-label">Número Conectado</div>
-        <div class="info-value" id="valPhone">Consultando...</div>
-      </div>
-      <div class="info-box">
-        <div class="info-label">Filtro de Grupo</div>
-        <div class="info-value" style="color: #60a5fa;" id="valGroup">Exclusivo</div>
-      </div>
-      <div class="info-box">
-        <div class="info-label">Tiempo Activo</div>
-        <div class="info-value" id="valUptime">0s</div>
-      </div>
-      <div class="info-box">
-        <div class="info-label">Memoria Usada</div>
-        <div class="info-value" id="valMem">0 MB</div>
-      </div>
-    </div>
-
-    <div class="note-box">
-      🔒 <strong>Canales Habilitados:</strong> El bot responde exclusivamente en el grupo principal configurado. Los mensajes privados (DMs) y grupos externos ajenos son ignorados.
-    </div>
-  </div>
-
-  <script>
-    let isCurrentlySuspended = false;
-    let isCurrentlyConnected = false;
-    let lastRenderedQr = "";
-
-    async function fetchStatus() {
-      try {
-        const res = await fetch("/api/bot/status");
-        if (res.status === 401) {
-          window.location.reload();
-          return;
-        }
-        const data = await res.json();
-        isCurrentlySuspended = !!data.isSuspended;
-        isCurrentlyConnected = !!data.isConnected;
-
-        const badge = document.getElementById("statusBadge");
-        const toggleBtn = document.getElementById("toggleBtn");
-        const qrContainer = document.getElementById("qrContainer");
-        const qrBox = document.getElementById("qrBox");
-
-        document.getElementById("valPhone").innerText = data.userPhone ? "+" + data.userPhone : "Sin vincular";
-        document.getElementById("valUptime").innerText = data.uptime || "0s";
-        document.getElementById("valMem").innerText = (data.heapMb || 0) + " MB";
-        document.getElementById("valGroup").innerText = data.targetGroup || "Exclusivo";
-
-        if (data.isSuspended) {
-          badge.className = "badge-status badge-suspended";
-          badge.innerText = "⏸️ Suspendido / Apagado";
-          toggleBtn.className = "btn-action btn-resume";
-          toggleBtn.innerText = "▶️ Encender / Reanudar Bot";
-          qrContainer.style.display = "none";
-        } else if (data.isConnected) {
-          badge.className = "badge-status badge-connected";
-          badge.innerText = "🟢 Conectado y Operativo";
-          toggleBtn.className = "btn-action btn-suspend";
-          toggleBtn.innerText = "⏸️ Apagar / Suspender Bot";
-          qrContainer.style.display = "none";
-        } else if (data.qrCode) {
-          badge.className = "badge-status badge-qr";
-          badge.innerText = "🟡 Esperando Escaneo de QR";
-          toggleBtn.className = "btn-action btn-suspend";
-          toggleBtn.innerText = "⏸️ Apagar / Suspender Bot";
-          if (data.qrCode !== lastRenderedQr) {
-            lastRenderedQr = data.qrCode;
-            if (qrBox) {
-              qrBox.innerHTML = "";
-              if (window.QRCode) {
-                new QRCode(qrBox, {
-                  text: data.qrCode,
-                  width: 240,
-                  height: 240,
-                  colorDark: "#000000",
-                  colorLight: "#ffffff",
-                });
-              } else {
-                qrBox.innerText = data.qrCode;
-              }
-            }
-          }
-          qrContainer.style.display = "block";
-        } else {
-          badge.className = "badge-status badge-offline";
-          badge.innerText = "🔴 Desconectado (Iniciando...)";
-          toggleBtn.className = "btn-action btn-suspend";
-          toggleBtn.innerText = "⏸️ Apagar / Suspender Bot";
-          qrContainer.style.display = "none";
-        }
-      } catch (e) {
-        console.warn("Error en polling de estado:", e);
-      }
-    }
-
-    async function toggleBotPower() {
-      const endpoint = isCurrentlySuspended ? "/api/bot/resume" : "/api/bot/suspend";
-      const confirmMsg = isCurrentlySuspended 
-        ? "¿Deseas reanudar y encender el bot en WhatsApp?"
-        : "¿Seguro que deseas suspender y apagar el bot? El socket se desconectará.";
-      
-      if (!confirm(confirmMsg)) return;
-
-      try {
-        const res = await fetch(endpoint, { method: "POST" });
-        const data = await res.json();
-        if (data.success) {
-          fetchStatus();
-        } else {
-          alert(data.error || "No se pudo cambiar el estado.");
-        }
-      } catch (err) {
-        alert("Error de comunicación con el servidor.");
-      }
-    }
-
-    async function handleUnlink() {
-      if (!confirm("⚠️ ¿Estás seguro de desvincular el número actual?\\nSe eliminará la sesión de PostgreSQL y auth_info local, y se generará un nuevo QR inmediatamente.")) {
-        return;
-      }
-
-      try {
-        const res = await fetch("/api/bot/unlink", { method: "POST" });
-        const data = await res.json();
-        if (data.success) {
-          alert("Sesión desvinculada. Esperando nuevo código QR...");
-          fetchStatus();
-        } else {
-          alert(data.error || "Error al desvincular sesión.");
-        }
-      } catch (err) {
-        alert("Error de red al desvincular.");
-      }
-    }
-
-    async function handleLogout() {
-      try {
-        await fetch("/api/logout", { method: "POST" });
-      } finally {
-        window.location.reload();
-      }
-    }
-
-    fetchStatus();
-    setInterval(fetchStatus, 3500);
-  </script>
-</body>
-</html>`;
-      res.end(html);
+      setSecurityHeaders(res, "text/html; charset=utf-8", {
+        allowQrCdn: isAuthorized,
+        isHttps,
+        noStore: true,
+      });
+      res.writeHead(200);
+      res.end(isAuthorized ? renderAdminDashboardHtml() : renderAdminLoginHtml(IS_ADMIN_AUTH_CONFIGURED));
       return;
     }
 

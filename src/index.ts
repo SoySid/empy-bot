@@ -3,6 +3,9 @@ import "./services/logger-silence.js";
 import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
+  fetchLatestWaWebVersion,
+  fetchLatestBaileysVersion,
+  WAVersion,
   GroupMetadata,
   WASocket,
 } from "@whiskeysockets/baileys";
@@ -62,6 +65,45 @@ let isReconnecting = false;
 let reconnectTimer: NodeJS.Timeout | null = null;
 let reconnectAttempts = 0;
 let isSuspended = false;
+let cachedWaVersion: WAVersion | undefined;
+let shouldRefreshWaVersion = false;
+
+async function resolveWhatsAppVersion(forceRefresh = false): Promise<WAVersion | undefined> {
+  if (cachedWaVersion && !forceRefresh) {
+    return cachedWaVersion;
+  }
+
+  try {
+    const waWeb = await Promise.race([
+      fetchLatestWaWebVersion({}),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 8000)),
+    ]);
+    if (waWeb?.version?.length === 3) {
+      cachedWaVersion = waWeb.version;
+      shouldRefreshWaVersion = false;
+      console.log(`[WhatsApp] Versión WA Web resuelta: ${cachedWaVersion.join(".")}`);
+      updateServerBotState({ waVersion: cachedWaVersion.join(".") });
+      return cachedWaVersion;
+    }
+  } catch (err: any) {
+    console.warn("[WhatsApp] No se pudo obtener última versión de WA Web, intentando fallback:", err?.message || err);
+  }
+
+  try {
+    const latest = await fetchLatestBaileysVersion();
+    if (latest?.version?.length === 3) {
+      cachedWaVersion = latest.version;
+      shouldRefreshWaVersion = false;
+      console.log(`[WhatsApp] Versión Baileys fallback: ${cachedWaVersion.join(".")}`);
+      updateServerBotState({ waVersion: cachedWaVersion.join(".") });
+      return cachedWaVersion;
+    }
+  } catch (err: any) {
+    console.warn("[WhatsApp] Falló fallback de versión Baileys:", err?.message || err);
+  }
+
+  return cachedWaVersion;
+}
 
 export async function suspendBot(): Promise<void> {
   if (isSuspended) return;
@@ -127,8 +169,18 @@ export async function unlinkAndResetBot(): Promise<void> {
     console.warn("[Bot Control] No se pudo borrar auth_info:", cleanErr);
   }
 
-  updateServerBotState({ isConnected: false, isSuspended: false, qrCode: undefined, userPhone: undefined, userName: undefined });
+  updateServerBotState({
+    isConnected: false,
+    isSuspended: false,
+    qrCode: undefined,
+    qrGeneratedAt: undefined,
+    userPhone: undefined,
+    userName: undefined,
+    lastDisconnectCode: undefined,
+    lastDisconnectReason: undefined,
+  });
   reconnectAttempts = 0;
+  shouldRefreshWaVersion = true;
   await connectToWhatsApp();
 }
 
@@ -184,8 +236,10 @@ async function connectToWhatsApp(): Promise<void> {
   await restoreAuthFromDb();
 
   const { state, saveCreds } = await useMultiFileAuthState("auth_info");
+  const version = await resolveWhatsAppVersion(shouldRefreshWaVersion);
 
   const sock = makeWASocket({
+    ...(version ? { version } : {}),
     logger: pino({ level: "warn" }),
     auth: state,
     syncFullHistory: false,
@@ -210,19 +264,34 @@ async function connectToWhatsApp(): Promise<void> {
     if (qr) {
       console.log("\n📱 Escaneá el código QR con WhatsApp:\n");
       qrcode.generate(qr, { small: true });
-      updateServerBotState({ isConnected: false, qrCode: qr });
+      updateServerBotState({
+        isConnected: false,
+        qrCode: qr,
+        qrGeneratedAt: new Date(),
+        lastDisconnectCode: undefined,
+        lastDisconnectReason: undefined,
+      });
     }
 
     if (connection === "close") {
-      updateServerBotState({ isConnected: false });
+      const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+      const reasonMsg = (lastDisconnect?.error as Error)?.message;
+      updateServerBotState({
+        isConnected: false,
+        lastDisconnectCode: statusCode,
+        lastDisconnectReason: reasonMsg,
+      });
       if (isSuspended) {
         console.log("[WhatsApp] Conexión cerrada y bot suspendido. No se reintentará conexión.");
         return;
       }
 
-      const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+      if (statusCode === 405) {
+        shouldRefreshWaVersion = true;
+      }
+
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      console.log(`[WhatsApp] Conexión cerrada (status: ${statusCode}).`);
+      console.log(`[WhatsApp] Conexión cerrada (status: ${statusCode}${reasonMsg ? ` - ${reasonMsg}` : ""}).`);
 
       if (shouldReconnect) {
         scheduleReconnect();
@@ -244,6 +313,7 @@ async function connectToWhatsApp(): Promise<void> {
 
         console.log("[WhatsApp] Reiniciando conexión para generar nuevo código QR...");
         reconnectAttempts = 0;
+        shouldRefreshWaVersion = true;
         setTimeout(() => {
           connectToWhatsApp().catch((e) => console.error("[WhatsApp] Error al reconectar para nuevo QR:", e));
         }, 2000);
@@ -256,6 +326,9 @@ async function connectToWhatsApp(): Promise<void> {
       updateServerBotState({
         isConnected: true,
         qrCode: undefined,
+        qrGeneratedAt: undefined,
+        lastDisconnectCode: undefined,
+        lastDisconnectReason: undefined,
         userPhone: sock.user?.id ? sock.user.id.split(":")[0] : undefined,
         userName: sock.user?.name,
         lastConnectedAt: new Date(),
