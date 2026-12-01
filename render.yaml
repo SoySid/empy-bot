@@ -29,3 +29,5 @@ services:
         sync: false
       - key: YOUTUBE_COOKIES
         sync: false
+      - key: YTDLP_PROXY
+        sync: false

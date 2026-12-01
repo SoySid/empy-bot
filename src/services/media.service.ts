@@ -19,6 +19,8 @@ export interface MediaDownloadResult {
   type: "video" | "image" | "audio";
   caption?: string;
   title?: string;
+  mimetype?: string;
+  fileExt?: string;
   errorNotice?: string;
 }
 
@@ -335,6 +337,16 @@ function hasYtdlAuthCookies(content: string): boolean {
   return /(?:^|\t|;|\s)(?:SAPISID|__Secure-3PAPISID)(?:\t|=)/m.test(content);
 }
 
+function getYtDlpProxyArgs(): string[] {
+  const raw = (process.env.YTDLP_PROXY || "").trim();
+  if (!raw) return [];
+  if (!/^(https?|socks4|socks5h?):\/\/[^\s]+$/i.test(raw)) {
+    console.warn("[Media Service] YTDLP_PROXY tiene formato inválido y fue ignorado.");
+    return [];
+  }
+  return ["--proxy", raw];
+}
+
 export async function downloadWithYtDlp(
   url: string,
   defaultCaption?: string
@@ -387,6 +399,8 @@ export async function downloadWithYtDlp(
   } else if (process.env.BROWSER_COOKIES) {
     args.push("--cookies-from-browser", process.env.BROWSER_COOKIES.trim());
   }
+
+  args.push(...getYtDlpProxyArgs());
 
   if (!isSafePublicUrl(url)) {
     return {
@@ -553,13 +567,13 @@ async function convertBufferToMp3(inputBuffer: Buffer, ext = "m4a"): Promise<Buf
   try {
     fs.writeFileSync(inPath, inputBuffer);
     const codecArgs =
-      ext === "webm"
+      safeExt === "webm"
         ? ["-c:a", "aac", "-b:a", "128k"]
         : ["-c:a", "copy"];
     await execFileAsync(
       FFMPEG_PATH,
       ["-y", "-nostdin", "-loglevel", "error", "-i", inPath, "-vn", ...codecArgs, "-movflags", "+faststart", "-f", "ipod", outPath],
-      { timeout: 25000 }
+      { timeout: 45000 }
     );
     return fs.readFileSync(outPath);
   } finally {
@@ -906,314 +920,6 @@ async function downloadYouTubeInnerTube(
   return null;
 }
 
-const PIPED_INSTANCES = [
-  "https://pipedapi.ducks.party",
-  "https://api.piped.private.coffee",
-];
-
-async function downloadYouTubePiped(
-  videoId: string,
-  audioOnly: boolean,
-  defaultCaption?: string
-): Promise<MediaDownloadResult | null> {
-  const mediaType = audioOnly ? "audio" : "video";
-  const mediaName = audioOnly ? "El audio" : "El video";
-  const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
-
-  for (const inst of PIPED_INSTANCES) {
-    try {
-      const res = await axios.get(`${inst}/streams/${videoId}`, {
-        timeout: 4000,
-        headers: { "User-Agent": ua },
-      });
-
-      const title: string = res.data?.title || defaultCaption || "YouTube Media";
-      const videoStreams: any[] = res.data?.videoStreams || [];
-      const audioStreams: any[] = res.data?.audioStreams || [];
-
-      if (audioOnly) {
-        const audioCandidate =
-          audioStreams.find(
-            (a) => a.url && isSafePublicUrl(a.url) && (a.mimeType?.includes("audio/mp4") || a.format === "M4A")
-          ) ||
-          audioStreams.find((a) => a.url && isSafePublicUrl(a.url));
-
-        if (audioCandidate?.url) {
-          const aLen = parseInt(audioCandidate.contentLength || "0", 10);
-          if (aLen > MAX_WHATSAPP_BYTES) {
-            return {
-              type: "audio",
-              errorNotice: `❌ ${mediaName} excede el límite de 50 MB permitido por WhatsApp.`,
-            };
-          }
-          const rawAudio = await downloadStreamChunked(audioCandidate.url, aLen > 0 ? aLen : 0, ua);
-          const ext = audioCandidate.mimeType?.includes("webm") ? "webm" : "m4a";
-          const mp3Buffer = await convertBufferToMp3(rawAudio, ext);
-          if (mp3Buffer.length > MAX_WHATSAPP_BYTES) {
-            return {
-              type: "audio",
-              errorNotice: `❌ ${mediaName} excede el límite de 50 MB permitido por WhatsApp.`,
-            };
-          }
-          return {
-            buffer: mp3Buffer,
-            type: "audio",
-            title,
-            caption: defaultCaption || title || "Audio de YouTube",
-          };
-        }
-
-        const muxedForAudio = videoStreams
-          .filter(
-            (v) =>
-              v.url &&
-              !v.videoOnly &&
-              isSafePublicUrl(v.url) &&
-              (v.format === "MPEG_4" || v.mimeType?.includes("video/mp4"))
-          )
-          .sort((a, b) => (parseInt(a.quality, 10) || 999) - (parseInt(b.quality, 10) || 999))[0];
-
-        if (muxedForAudio?.url) {
-          const vLen = parseInt(muxedForAudio.contentLength || "0", 10);
-          if (vLen > MAX_WHATSAPP_BYTES) {
-            return {
-              type: "audio",
-              errorNotice: `❌ ${mediaName} excede el límite de 50 MB permitido por WhatsApp.`,
-            };
-          }
-          const mp4Buf = await downloadStreamChunked(muxedForAudio.url, vLen > 0 ? vLen : 0, ua);
-          const mp3Buffer = await convertBufferToMp3(mp4Buf, "mp4");
-          if (mp3Buffer.length > MAX_WHATSAPP_BYTES) {
-            return {
-              type: "audio",
-              errorNotice: `❌ ${mediaName} excede el límite de 50 MB permitido por WhatsApp.`,
-            };
-          }
-          return {
-            buffer: mp3Buffer,
-            type: "audio",
-            title,
-            caption: defaultCaption || title || "Audio de YouTube",
-          };
-        }
-        continue;
-      }
-
-      const muxedCandidates = videoStreams
-        .filter(
-          (v) =>
-            v.url &&
-            !v.videoOnly &&
-            isSafePublicUrl(v.url) &&
-            (v.format === "MPEG_4" || v.mimeType?.includes("video/mp4")) &&
-            (!parseInt(v.quality, 10) || parseInt(v.quality, 10) <= 720)
-        )
-        .sort((a, b) => (parseInt(b.quality, 10) || 0) - (parseInt(a.quality, 10) || 0));
-
-      for (const candidate of muxedCandidates) {
-        const cLen = parseInt(candidate.contentLength || "0", 10);
-        if (cLen > MAX_WHATSAPP_BYTES) continue;
-        try {
-          const mp4Buffer = await downloadStreamChunked(candidate.url, cLen > 0 ? cLen : 0, ua);
-          if (mp4Buffer.length > MAX_WHATSAPP_BYTES) continue;
-          return {
-            buffer: mp4Buffer,
-            type: "video",
-            title,
-            caption: defaultCaption || title || "Acá tenés el video de YouTube",
-          };
-        } catch (dlErr: any) {
-          if (dlErr?.message === "MAX_FILESIZE_EXCEEDED") continue;
-        }
-      }
-    } catch (err: any) {
-      if (err?.message === "MAX_FILESIZE_EXCEEDED") {
-        return {
-          type: mediaType,
-          errorNotice: `❌ ${mediaName} excede el límite de 50 MB permitido por WhatsApp.`,
-        };
-      }
-      console.warn(`[Media Service] Piped (${inst}) falló para ${videoId}:`, err?.response?.status || err?.message);
-    }
-  }
-
-  return null;
-}
-
-const INVIDIOUS_INSTANCES = [
-  "https://yt.chocolatemoo53.com",
-];
-
-async function downloadYouTubeInvidious(
-  videoId: string,
-  audioOnly: boolean,
-  defaultCaption?: string
-): Promise<MediaDownloadResult | null> {
-  const mediaType = audioOnly ? "audio" : "video";
-  const mediaName = audioOnly ? "El audio" : "El video";
-
-  for (const inst of INVIDIOUS_INSTANCES) {
-    try {
-      const res = await axios.get(`${inst}/api/v1/videos/${videoId}`, {
-        timeout: 4000,
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-        },
-      });
-
-      const title: string = res.data?.title || defaultCaption || "YouTube Media";
-      const formatStreams: any[] = res.data?.formatStreams || [];
-      const adaptive: any[] = res.data?.adaptiveFormats || [];
-
-      if (audioOnly) {
-        const audioCandidates = adaptive.filter(
-          (f) => f.url && typeof f.type === "string" && f.type.startsWith("audio/")
-        );
-        const preferredAudio =
-          audioCandidates.find((f) => f.itag === "140" || f.itag === 140) ||
-          audioCandidates.find((f) => f.type?.includes("audio/mp4")) ||
-          audioCandidates.find((f) => f.itag === "251" || f.itag === 251) ||
-          audioCandidates[0] ||
-          formatStreams[0];
-
-        if (!preferredAudio?.url || !isSafePublicUrl(preferredAudio.url)) continue;
-
-        const audioLen = parseInt(preferredAudio.clen || preferredAudio.contentLength || "0", 10);
-        if (audioLen > MAX_WHATSAPP_BYTES) {
-          return {
-            type: "audio",
-            errorNotice: `❌ ${mediaName} excede el límite de 50 MB permitido por WhatsApp.`,
-          };
-        }
-
-        const rawAudio = await downloadStreamChunked(
-          preferredAudio.url,
-          audioLen,
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        );
-        const ext = preferredAudio.type?.includes("webm") ? "webm" : "m4a";
-        const mp3Buffer = await convertBufferToMp3(rawAudio, ext);
-
-        if (mp3Buffer.length > MAX_WHATSAPP_BYTES) {
-          return {
-            type: "audio",
-            errorNotice: `❌ ${mediaName} excede el límite de 50 MB permitido por WhatsApp.`,
-          };
-        }
-
-        return {
-          buffer: mp3Buffer,
-          type: "audio",
-          title,
-          caption: defaultCaption || title || "Audio de YouTube",
-        };
-      }
-
-      // Modo Video
-      const directMp4 = formatStreams.find(
-        (f) =>
-          f.url &&
-          isSafePublicUrl(f.url) &&
-          (f.container === "mp4" || (typeof f.type === "string" && f.type.includes("video/mp4"))) &&
-          (!f.resolution || parseInt(f.resolution, 10) <= 720)
-      );
-
-      if (directMp4?.url) {
-        const dLen = parseInt(directMp4.size || directMp4.contentLength || "0", 10);
-        if (dLen > MAX_WHATSAPP_BYTES) {
-          return {
-            type: "video",
-            errorNotice: `❌ ${mediaName} excede el límite de 50 MB permitido por WhatsApp.`,
-          };
-        }
-
-        const mp4Buffer = await downloadStreamChunked(
-          directMp4.url,
-          dLen,
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        );
-
-        return {
-          buffer: mp4Buffer,
-          type: "video",
-          title,
-          caption: defaultCaption || title || "Acá tenés el video de YouTube",
-        };
-      }
-
-      // Si formatStreams no tiene MP4 multiplexado, intentar multiplexar video H264 + audio AAC de adaptive
-      const h264Candidates = adaptive
-        .filter(
-          (f) =>
-            f.url &&
-            isSafePublicUrl(f.url) &&
-            typeof f.type === "string" &&
-            f.type.includes("video/mp4") &&
-            f.type.includes("avc1") &&
-            (!f.resolution || parseInt(f.resolution, 10) <= 720)
-        )
-        .sort((a, b) => (parseInt(b.resolution, 10) || 0) - (parseInt(a.resolution, 10) || 0));
-
-      const aacAudio = adaptive.find(
-        (f) =>
-          f.url &&
-          isSafePublicUrl(f.url) &&
-          typeof f.type === "string" &&
-          (f.type.includes("audio/mp4") || f.itag === "140" || f.itag === 140)
-      );
-
-      if (h264Candidates.length > 0 && aacAudio?.url) {
-        const aLen = parseInt(aacAudio.clen || aacAudio.contentLength || "0", 10);
-        const validPairs = h264Candidates.filter((v) => {
-          const vLen = parseInt(v.clen || v.contentLength || "0", 10);
-          return vLen > 0 && vLen + aLen <= MAX_WHATSAPP_BYTES;
-        });
-
-        if (validPairs.length === 0 && h264Candidates.some((v) => parseInt(v.clen || v.contentLength || "0", 10) > 0)) {
-          return {
-            type: "video",
-            errorNotice: `❌ ${mediaName} excede el límite de 50 MB permitido por WhatsApp.`,
-          };
-        }
-
-        const chosenVideo = validPairs[0] || h264Candidates[h264Candidates.length - 1];
-        const vLen = parseInt(chosenVideo.clen || chosenVideo.contentLength || "0", 10);
-
-        const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
-        const [vBuf, aBuf] = await Promise.all([
-          downloadStreamChunked(chosenVideo.url, vLen, ua),
-          downloadStreamChunked(aacAudio.url, aLen, ua),
-        ]);
-
-        const mp4Buffer = await muxVideoAndAudioToMp4(vBuf, aBuf);
-        if (mp4Buffer.length > MAX_WHATSAPP_BYTES) {
-          return {
-            type: "video",
-            errorNotice: `❌ ${mediaName} excede el límite de 50 MB permitido por WhatsApp.`,
-          };
-        }
-        return {
-          buffer: mp4Buffer,
-          type: "video",
-          title,
-          caption: defaultCaption || title || "Acá tenés el video de YouTube",
-        };
-      }
-    } catch (err: any) {
-      if (err?.message === "MAX_FILESIZE_EXCEEDED") {
-        return {
-          type: mediaType,
-          errorNotice: `❌ ${mediaName} excede el límite de 50 MB permitido por WhatsApp.`,
-        };
-      }
-      console.warn(`[Media Service] Invidious (${inst}) falló para ${videoId}:`, err?.response?.status || err?.message);
-    }
-  }
-
-  return null;
-}
-
 type PoTokenFn = Awaited<ReturnType<typeof createPoTokenProvider>>;
 let sharedPoTokenProviderPromise: Promise<PoTokenFn | null> | null = null;
 let ytdlAuthClientPromise: Promise<Ytdl> | null = null;
@@ -1439,8 +1145,8 @@ async function runYtDlpYouTubeAttempt(options: {
   const extractorArgs = cookiesPath
     ? "youtube:player_client=tv,web,mweb"
     : poToken
-      ? `youtube:player_client=mweb,web_safari,ios,android;po_token=mweb.gvs+${poToken}`
-      : "youtube:player_client=mweb,web_safari,ios,android";
+      ? `youtube:player_client=android_vr,mweb,web_safari,ios;po_token=mweb.gvs+${poToken}`
+      : "youtube:player_client=android_vr,mweb,web_safari,ios";
 
   const args = [
     "-4",
@@ -1469,6 +1175,7 @@ async function runYtDlpYouTubeAttempt(options: {
     args.push("--cookies", cookiesPath);
   }
 
+  args.push(...getYtDlpProxyArgs());
   args.push("--", target);
 
   try {
@@ -1512,6 +1219,143 @@ async function runYtDlpYouTubeAttempt(options: {
   }
 }
 
+function cleanYouTubeTitleForSearch(rawTitle: string, rawAuthor?: string): string {
+  const cleaned = rawTitle
+    .replace(/[\(\[]\s*(?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|video\s*oficial|audio\s*oficial|letra|lyrics?|4k\s*remaster|hd|hq|remastered(?:\s*\d{4})?|prod\.?\s*by[^\)\]]*)\s*[\)\]]/gi, " ")
+    .replace(/\s*\|\s*[^|]+$/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const author = (rawAuthor || "")
+    .replace(/\s*-\s*Topic$/i, "")
+    .replace(/VEVO$/i, "")
+    .trim();
+
+  if (author && !cleaned.toLowerCase().includes(author.toLowerCase())) {
+    return `${author} ${cleaned}`.slice(0, 120).trim();
+  }
+  return cleaned.slice(0, 120).trim();
+}
+
+async function resolveYouTubeOEmbedQuery(videoId: string): Promise<{ query: string; title: string } | null> {
+  try {
+    const res = await axios.get("https://www.youtube.com/oembed", {
+      params: { url: `https://www.youtube.com/watch?v=${videoId}`, format: "json" },
+      timeout: 4500,
+    });
+    const rawTitle = typeof res.data?.title === "string" ? res.data.title.trim() : "";
+    const rawAuthor = typeof res.data?.author_name === "string" ? res.data.author_name.trim() : "";
+    if (!rawTitle) return null;
+    const query = cleanYouTubeTitleForSearch(rawTitle, rawAuthor) || rawTitle;
+    return { query, title: rawTitle };
+  } catch {
+    return null;
+  }
+}
+
+async function runSoundCloudSearchAttempt(
+  binaryPath: string,
+  searchQuery: string,
+  filterFullTrack: boolean,
+  displayTitle?: string,
+  defaultCaption?: string
+): Promise<MediaDownloadResult | null> {
+  const filePrefix = `sc_aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const outPattern = path.join(TEMP_DIR, `${filePrefix}.%(ext)s`);
+  const target = `${filterFullTrack ? "scsearch5" : "scsearch1"}:${searchQuery}`;
+
+  const args = [
+    "-4",
+    "--no-warnings",
+    "--max-filesize", "50M",
+    "-N", "4",
+    "-f", "ba[ext=mp3]/ba[ext=m4a]/ba",
+    "--max-downloads", "1",
+    ...(filterFullTrack ? ["--match-filter", "duration > 45 & duration < 900"] : ["--match-filter", "duration < 900"]),
+    "--print", "after_move:%(title)s",
+    "-o", outPattern,
+  ];
+
+  if (FFMPEG_PATH && fs.existsSync(FFMPEG_PATH)) {
+    if (process.platform !== "win32") {
+      try { fs.chmodSync(FFMPEG_PATH, 0o755); } catch {}
+    }
+    args.push("--ffmpeg-location", FFMPEG_PATH);
+  }
+
+  args.push("--", target);
+
+  let stdout = "";
+  try {
+    const execRes = await execFileAsync(binaryPath, args, { timeout: 65000 });
+    stdout = execRes.stdout || "";
+  } catch (err: any) {
+    // yt-dlp con --max-downloads 1 puede retornar exit code 101 tras descargar el primer archivo válido
+    stdout = (err?.stdout || "").toString();
+  }
+
+  try {
+    const files = fs.readdirSync(TEMP_DIR).filter((f) => f.startsWith(filePrefix) && !f.endsWith(".part"));
+    if (files.length === 0) return null;
+
+    const downloadedPath = path.join(TEMP_DIR, files[0]);
+    const stat = fs.statSync(downloadedPath);
+    if (stat.size <= 1024 || stat.size > MAX_WHATSAPP_BYTES) {
+      return null;
+    }
+
+    const buffer = fs.readFileSync(downloadedPath);
+    const scTitle = stdout ? stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)[0] : undefined;
+    const finalTitle = displayTitle || scTitle || searchQuery;
+
+    return {
+      buffer,
+      type: "audio",
+      title: finalTitle,
+      caption: defaultCaption || finalTitle,
+    };
+  } catch (readErr: any) {
+    console.warn("[Media Service] Error leyendo audio de SoundCloud:", readErr?.message || readErr);
+    return null;
+  } finally {
+    try {
+      const files = fs.readdirSync(TEMP_DIR).filter((f) => f.startsWith(filePrefix));
+      for (const f of files) fs.unlinkSync(path.join(TEMP_DIR, f));
+    } catch {}
+  }
+}
+
+async function downloadAudioViaSoundCloudFallback(
+  rawInput: string,
+  ytId: string | null,
+  binaryPath: string,
+  defaultCaption?: string
+): Promise<MediaDownloadResult | null> {
+  const isUrl = /^https?:\/\//i.test(rawInput);
+  let searchQuery = isUrl ? "" : rawInput.trim();
+  let displayTitle: string | undefined;
+
+  if (ytId) {
+    const meta = await resolveYouTubeOEmbedQuery(ytId);
+    if (meta) {
+      displayTitle = meta.title;
+      if (!searchQuery) {
+        searchQuery = meta.query;
+      }
+    }
+  }
+
+  if (!searchQuery || searchQuery.length < 2) {
+    return null;
+  }
+
+  console.log(`[Media Service] YouTube bloqueado; buscando audio alternativo en SoundCloud para: "${searchQuery}"`);
+  const fullTrack = await runSoundCloudSearchAttempt(binaryPath, searchQuery, true, displayTitle, defaultCaption);
+  if (fullTrack) return fullTrack;
+
+  return await runSoundCloudSearchAttempt(binaryPath, searchQuery, false, displayTitle, defaultCaption);
+}
+
 async function downloadYouTubeWithYtDlp(
   input: string,
   audioOnly: boolean,
@@ -1538,12 +1382,6 @@ async function downloadYouTubeWithYtDlp(
 
     const fastResult = await downloadYouTubeInnerTube(ytId, audioOnly, defaultCaption);
     if (fastResult) return fastResult;
-
-    const pipedResult = await downloadYouTubePiped(ytId, audioOnly, defaultCaption);
-    if (pipedResult) return pipedResult;
-
-    const invidiousResult = await downloadYouTubeInvidious(ytId, audioOnly, defaultCaption);
-    if (invidiousResult) return invidiousResult;
   }
 
   if ((isUrl || ytId) && process.env.COBALT_API_URL) {
@@ -1609,6 +1447,12 @@ async function downloadYouTubeWithYtDlp(
     };
   }
 
+  // En modo audio (!mp3), si YouTube bloqueó o falló la IP de Render, intentar SoundCloud vía oEmbed/búsqueda
+  if (audioOnly) {
+    const scFallback = await downloadAudioViaSoundCloudFallback(trimmed, ytId, binaryPath, defaultCaption);
+    if (scFallback) return scFallback;
+  }
+
   if (/Video unavailable|This video is unavailable|has been removed/i.test(stderr)) {
     return {
       type: mediaType,
@@ -1623,8 +1467,9 @@ async function downloadYouTubeWithYtDlp(
     });
     return {
       type: mediaType,
-      errorNotice:
-        "⚠️ *Bloqueo de YouTube en el servidor:*\nYouTube bloqueó la descarga desde la IP del servidor y rechazó la verificación actual. Podés actualizar `COOKIES_TXT` / `YOUTUBE_COOKIES` en Render o configurar `COBALT_API_URL`.",
+      errorNotice: audioOnly
+        ? "⚠️ *Bloqueo de YouTube en el servidor:*\nYouTube bloqueó la IP del servidor y tampoco encontré esa pista en el respaldo alternativo. Probá con el nombre de la canción (`!mp3 artista tema`) o actualizá `COOKIES_TXT` / `YTDLP_PROXY` en Render."
+        : "⚠️ *Bloqueo de YouTube en el servidor:*\nYouTube bloqueó la descarga desde la IP del servidor. Podés actualizar `COOKIES_TXT` / `YOUTUBE_COOKIES`, o configurar `YTDLP_PROXY` / `COBALT_API_URL` en Render.",
     };
   }
 

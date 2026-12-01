@@ -52,6 +52,23 @@ function extractTargetUrl(ctx: CommandContext): string | null {
   return null;
 }
 
+function detectAudioFormat(buffer: Buffer, mediaResult: MediaDownloadResult): { mimetype: string; ext: string } {
+  if (mediaResult.mimetype && mediaResult.fileExt) {
+    return { mimetype: mediaResult.mimetype, ext: mediaResult.fileExt };
+  }
+  if (buffer.length >= 12) {
+    // MP4 / M4A container ('ftyp' at byte offset 4)
+    if (buffer.subarray(4, 8).toString("ascii") === "ftyp") {
+      return { mimetype: "audio/mp4", ext: "m4a" };
+    }
+    // Ogg Opus ('OggS')
+    if (buffer.subarray(0, 4).toString("ascii") === "OggS") {
+      return { mimetype: "audio/ogg; codecs=opus", ext: "ogg" };
+    }
+  }
+  return { mimetype: "audio/mpeg", ext: "mp3" };
+}
+
 async function fetchMediaResultBuffer(mediaResult: MediaDownloadResult): Promise<Buffer> {
   if (mediaResult.buffer) return mediaResult.buffer;
   if (!mediaResult.url) throw new Error("No se obtuvo contenido descargable.");
@@ -147,13 +164,14 @@ export const downloadCommand: Command = {
         const safeTitle = (mediaResult.title || mediaResult.caption || "audio")
           .replace(/[\\/:*?"<>|]/g, "")
           .slice(0, 80);
+        const audioFmt = detectAudioFormat(buffer, mediaResult);
         await sock.sendMessage(
           remoteJid,
           {
             audio: buffer,
-            mimetype: "audio/mpeg",
+            mimetype: audioFmt.mimetype,
             ptt: false,
-            fileName: `${safeTitle}.mp3`,
+            fileName: `${safeTitle}.${audioFmt.ext}`,
           },
           { quoted: msg as any }
         );
@@ -239,14 +257,15 @@ export const mp3Command: Command = {
       const safeTitle = (mediaResult.title || mediaResult.caption || "audio")
         .replace(/[\\/:*?"<>|]/g, "")
         .slice(0, 80);
+      const audioFmt = detectAudioFormat(buffer, mediaResult);
 
       await sock.sendMessage(
         remoteJid,
         {
           audio: buffer,
-          mimetype: "audio/mpeg",
+          mimetype: audioFmt.mimetype,
           ptt: false,
-          fileName: `${safeTitle}.mp3`,
+          fileName: `${safeTitle}.${audioFmt.ext}`,
         },
         { quoted: msg as any }
       );
