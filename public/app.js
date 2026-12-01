@@ -70,8 +70,9 @@
     { name: "!tarot", aliases: "!tirada", cat: "Astrología y Tarot", desc: "Tirada de cartas de tarot con interpretación simbólica contextualizada." },
     { name: "!setcumple", aliases: "!setsigno, !micumple, !misigno", cat: "Astrología y Tarot", desc: "Guarda tu fecha de nacimiento, hora, ciudad o signo en UserFact para cálculos automáticos." },
 
-    // Minijuegos (22)
+    // Minijuegos (23)
     { name: "!juegos", aliases: "", cat: "Minijuegos", desc: "Cartelera interactiva con todos los minijuegos activos, reglas y pozos." },
+    { name: "!akinator", aliases: "!aki, !genio", cat: "Minijuegos", desc: "Akinator en WhatsApp: pensá un personaje y respondé 1-5 en hasta 20 preguntas." },
     { name: "!pescar", aliases: "!pesca", cat: "Minijuegos", desc: "Jornada de pesca deportiva para capturar especies de distinto valor y rareza." },
     { name: "!acuario", aliases: "!peces", cat: "Minijuegos", desc: "Muestra tu acuario personal con todos los ejemplares pescados." },
     { name: "!tiendapesca", aliases: "", cat: "Minijuegos", desc: "Catálogo de cañas de pescar y carnadas especiales." },

@@ -18,3 +18,4 @@ export { tuttifruttiCommand } from "./tuttifrutti.js";
 export { ciegoCommand, unirmeCommand } from "./ciego.js";
 export { impostorCommand, votarCommand, terminarImpostorCommand } from "./impostor.js";
 export { quienCommand } from "./quien.js";
+export { akinatorCommand } from "./akinator.js";

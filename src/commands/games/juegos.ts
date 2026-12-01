@@ -16,7 +16,7 @@ export const juegosCommand: Command = {
       `• Trivia de geografía con la bandera oficial y pistas de continente/capital.\n` +
       `• El primero en adivinar el país gana el pozo.\n` +
       `• *Premio:* *$10.000 a $20.000* fichas.\n\n` +
-      (FEATURE_FLAGS.WORK_FISHING_SURVIVAL_ENABLED
+      (FEATURE_FLAGS.FISHING_ENABLED
         ? `🎣 *3. Pesca de Río & Laguna* (\`!pescar\` o \`!pesca\`)\n` +
           `• Tirás la línea con tu caja de carnadas acumulables.\n` +
           `• Hay 30 peces coleccionables para tu \`!acuario\` con pesos y récords.\n` +
@@ -63,6 +63,10 @@ export const juegosCommand: Command = {
       `🔎 *14. ¿Quién lo dijo?* (\`!quien\`, \`!quiendijo\` o \`!adivinaquien\`)\n` +
       `• Muestra una frase real del historial del grupo con sospechosos rotativos para adivinar quién la escribió.\n` +
       `• *Premio:* *$12.000 a $20.000* fichas.\n\n` +
+      `🧞 *15. Akinator* (\`!akinator\`, \`!aki\` o \`!genio [tema]\`)\n` +
+      `• Pensás un personaje real o ficticio y Empy intenta adivinarlo en hasta 20 preguntas.\n` +
+      `• Respondés directo en el chat: \`1\` Sí · \`2\` No · \`3\` No sé · \`4\` Prob. sí · \`5\` Prob. no.\n` +
+      `• *Premio:* *$12.000* fichas si adivina (≥5 preg.) o *$60.000 a $100.000* fichas si lográs vencerlo.\n\n` +
       `🎭 *Humor y Generadores:*\n` +
       `• \`!roast\` — Bardeo visual con remate ácido citando una foto o sticker.\n` +
       `• \`!tweet <texto> [@user]\` — Genera una imagen de tweet verificado en modo oscuro.\n` +

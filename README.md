@@ -229,6 +229,7 @@ Es posible anteponer etiquetas entre corchetes para alterar la entonación del m
 | `!ciego` | `!elnumero`, `!unirme`, `!arriesgar` | Juego de deducción con números asignados al privado, debate grupal y margen ±3. |
 | `!impostor` | `!imp`, `!votar`, `!terminarimpostor` | Deducción social grupal: palabra secreta por privado, 1 impostor, votación sin límite de tiempo y cierre manual. |
 | `!quien` | `!quiendijo`, `!adivinaquien` | Muestra una frase real del historial del grupo con sospechosos rotativos para adivinar quién la escribió. |
+| `!akinator [tema]` | `!aki`, `!genio` | Adivina en hasta 20 preguntas qué personaje real o ficticio estás pensando (`$12.000` si acierta, `$60.000–$100.000` si lo vencés). |
 
 ---
 

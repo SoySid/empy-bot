@@ -14,6 +14,8 @@ import {
   isTuttiFruttiGameActive,
 } from "./tuttifrutti.service.js";
 import { checkQuienGuess, isQuienGameActive } from "./quien.service.js";
+import { isAkinatorGameActive, processAkinatorTurn } from "./akinator.service.js";
+import { dispatchAkinatorStepResult } from "../../commands/games/akinator.js";
 import { setGameCooldown } from "./game-cooldown.service.js";
 
 function formatMention(senderProfile: any): string {
@@ -342,6 +344,15 @@ export async function interceptGameGuess(ctx: MessageContext): Promise<boolean> 
           { react: { text: "❌", key: msg.key } }
         ).catch(() => {});
       }
+      return true;
+    }
+  }
+
+  // 9. ¿Hay partida de Akinator activa?
+  if (isAkinatorGameActive(remoteJid)) {
+    const akiRes = await processAkinatorTurn(remoteJid, senderProfile.jid, cleanBody);
+    if (!akiRes.ignored) {
+      await dispatchAkinatorStepResult(sock, remoteJid, msg, senderProfile, akiRes);
       return true;
     }
   }

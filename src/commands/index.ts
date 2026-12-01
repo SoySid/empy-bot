@@ -116,6 +116,7 @@ import {
   votarCommand,
   terminarImpostorCommand,
   quienCommand,
+  akinatorCommand,
 } from "./games/index.js";
 
 // Comandos estáticos
@@ -190,10 +191,10 @@ const staticCommands: Command[] = [
   inspeccionarCommand,
   reiniciarEcoCommand,
   juegosCommand,
-  ...(FEATURE_FLAGS.WORK_FISHING_SURVIVAL_ENABLED ? [pescarCommand] : []),
-  ...(FEATURE_FLAGS.WORK_FISHING_SURVIVAL_ENABLED ? [acuarioCommand] : []),
-  ...(FEATURE_FLAGS.WORK_FISHING_SURVIVAL_ENABLED ? [tiendaPescaCommand] : []),
-  ...(FEATURE_FLAGS.WORK_FISHING_SURVIVAL_ENABLED ? [comprarPescaCommand] : []),
+  ...(FEATURE_FLAGS.FISHING_ENABLED ? [pescarCommand] : []),
+  ...(FEATURE_FLAGS.FISHING_ENABLED ? [acuarioCommand] : []),
+  ...(FEATURE_FLAGS.FISHING_ENABLED ? [tiendaPescaCommand] : []),
+  ...(FEATURE_FLAGS.FISHING_ENABLED ? [comprarPescaCommand] : []),
   pokemonCommand,
   pokedexCommand,
   banderaCommand,
@@ -218,6 +219,7 @@ const staticCommands: Command[] = [
   votarCommand,
   terminarImpostorCommand,
   quienCommand,
+  akinatorCommand,
   hoyCommand,
   cumpleCommand,
   letraCommand,
