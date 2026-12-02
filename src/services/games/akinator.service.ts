@@ -1,4 +1,4 @@
-import { generateWithGemini } from "../ai.service.js";
+import { generateAkinatorJson } from "../ai.service.js";
 import { modifyBalance } from "../economy.service.js";
 import {
   AkinatorTopicSchema,
@@ -9,6 +9,11 @@ import {
 } from "../../schemas/akinator.schema.js";
 
 export type AkinatorAnswerCode = "yes" | "no" | "unknown" | "probably" | "probably_not";
+
+export interface AkinatorTurnContext {
+  isExplicitCommand?: boolean;
+  isQuotedBot?: boolean;
+}
 
 export interface AkinatorHistoryEntry {
   question: string;
@@ -24,6 +29,7 @@ export interface ActiveAkinatorGame {
   topic?: string;
   phase: "asking" | "guessing" | "reveal";
   history: AkinatorHistoryEntry[];
+  candidatePool: string[];
   rejectedGuesses: string[];
   currentQuestion?: string;
   currentGuess?: {
@@ -40,7 +46,7 @@ export interface ActiveAkinatorGame {
 }
 
 export const AKINATOR_MAX_QUESTIONS = 20;
-export const AKINATOR_MAX_WRONG_GUESSES = 2;
+export const AKINATOR_MAX_WRONG_GUESSES = 3;
 export const AKINATOR_TURN_TIMEOUT_MS = 90 * 1000;
 export const AKINATOR_REVEAL_TIMEOUT_MS = 60 * 1000;
 export const AKINATOR_BOT_GUESS_REWARD = 12000; // $3.000 * 4
@@ -62,22 +68,29 @@ const STOP_WORDS = new Set([
   "se", "lo", "le", "si", "no", "mas", "muy", "como", "fue", "tiene", "hace",
 ]);
 
-const FALLBACK_QUESTIONS = [
-  "¿Es una persona real (o existió en la vida real)?",
-  "¿Es de género masculino?",
-  "¿Nació o pertenece al continente americano?",
-  "¿Es famoso principalmente por el deporte?",
-  "¿Aparece en anime, manga o dibujos animados?",
-  "¿Es un personaje de videojuegos?",
-  "¿Protagoniza películas o series de acción real?",
-  "¿Tiene poderes sobrenaturales o habilidades mágicas?",
-  "¿Es argentino o muy famoso en Argentina?",
-  "¿Se hizo conocido por música, YouTube o Twitch?",
-  "¿Sigue vivo actualmente (o activo en su historia)?",
-  "¿Es considerado un héroe o protagonista principal?",
-  "¿Es un villano o antagonista?",
-  "¿Usa un arma, objeto o vestimenta muy reconocible?",
-  "¿Alcanzó su mayor fama después del año 2000?",
+interface FallbackQuestionItem {
+  text: string;
+  requiresReal?: boolean;
+  requiresFictional?: boolean;
+  excludedTopics?: RegExp;
+}
+
+const FALLBACK_QUESTIONS: FallbackQuestionItem[] = [
+  { text: "¿Es una persona real (o existió en la vida real)?", excludedTopics: /f[uú]tbol|deport|pol[ií]t|m[uú]sic|cantant|streamer|youtuber|anime|manga|videojueg|pokemon|pok[eé]mon|marvel|dc/i },
+  { text: "¿Es de género masculino?" },
+  { text: "¿Nació o pertenece al continente americano?" },
+  { text: "¿Alcanzó su mayor fama después del año 2000?" },
+  { text: "¿Sigue vivo actualmente (o activo en su historia)?", requiresReal: true },
+  { text: "¿Es argentino o muy famoso en Argentina?" },
+  { text: "¿Es famoso principalmente por el deporte?", requiresReal: true, excludedTopics: /anime|manga|videojueg|pokemon|pok[eé]mon|m[uú]sic/i },
+  { text: "¿Se hizo conocido por música, YouTube o Twitch?", requiresReal: true, excludedTopics: /f[uú]tbol|deport|anime|manga|videojueg/i },
+  { text: "¿Aparece en anime, manga o dibujos animados?", requiresFictional: true, excludedTopics: /f[uú]tbol|deport|pol[ií]t/i },
+  { text: "¿Es un personaje de videojuegos?", requiresFictional: true, excludedTopics: /f[uú]tbol|deport|pol[ií]t|anime|manga/i },
+  { text: "¿Protagoniza películas o series de acción real?", requiresFictional: true, excludedTopics: /f[uú]tbol|deport|anime|manga/i },
+  { text: "¿Tiene poderes sobrenaturales o habilidades mágicas?", requiresFictional: true, excludedTopics: /f[uú]tbol|deport|pol[ií]t/i },
+  { text: "¿Es considerado un héroe o protagonista principal?", requiresFictional: true },
+  { text: "¿Es un villano o antagonista?", requiresFictional: true },
+  { text: "¿Usa un arma, objeto o vestimenta muy reconocible?", requiresFictional: true },
 ];
 
 const activeAkinatorGames = new Map<string, ActiveAkinatorGame>();
@@ -95,7 +108,10 @@ export function getActiveAkinatorGame(remoteJid: string): ActiveAkinatorGame | u
  * Parsea la respuesta en fase de preguntas o adivinanza.
  * Devuelve null si el texto no corresponde a una respuesta válida (para no interferir con charla normal).
  */
-export function parseAkinatorAnswer(rawText: string): AkinatorAnswerCode | null {
+export function parseAkinatorAnswer(
+  rawText: string,
+  allowCasualFillers = false
+): AkinatorAnswerCode | null {
   const clean = rawText
     .trim()
     .toLowerCase()
@@ -106,16 +122,39 @@ export function parseAkinatorAnswer(rawText: string): AkinatorAnswerCode | null 
 
   if (!clean || clean.length > 32) return null;
 
-  if (clean === "1" || clean === "si" || clean === "sip" || clean === "obvio" || clean === "claro" || clean === "exacto") {
+  if (
+    clean === "1" ||
+    clean === "si" ||
+    clean === "sip" ||
+    (allowCasualFillers && (clean === "obvio" || clean === "claro" || clean === "exacto"))
+  ) {
     return "yes";
   }
-  if (clean === "2" || clean === "no" || clean === "nop" || clean === "nunca" || clean === "para nada") {
+  if (
+    clean === "2" ||
+    clean === "no" ||
+    clean === "nop" ||
+    (allowCasualFillers && (clean === "nunca" || clean === "para nada"))
+  ) {
     return "no";
   }
-  if (clean === "3" || clean === "no se" || clean === "nose" || clean === "ns" || clean === "ni idea" || clean === "depende") {
+  if (
+    clean === "3" ||
+    clean === "no se" ||
+    clean === "nose" ||
+    clean === "ns" ||
+    clean === "ni idea" ||
+    (allowCasualFillers && clean === "depende")
+  ) {
     return "unknown";
   }
-  if (clean === "4" || clean === "probablemente" || clean === "probablemente si" || clean === "creo que si" || clean === "capaz") {
+  if (
+    clean === "4" ||
+    clean === "probablemente" ||
+    clean === "probablemente si" ||
+    clean === "creo que si" ||
+    (allowCasualFillers && clean === "capaz")
+  ) {
     return "probably";
   }
   if (clean === "5" || clean === "probablemente no" || clean === "creo que no" || clean === "no creo") {
@@ -211,9 +250,52 @@ function scheduleGameTimer(game: ActiveAkinatorGame, durationMs: number): void {
   }, durationMs);
 }
 
-function pickFallbackQuestion(history: AkinatorHistoryEntry[]): string {
-  const next = FALLBACK_QUESTIONS.find((q) => !isDuplicateQuestion(q, history));
-  return next || `¿Tiene algún rasgo físico, apodo o frase icónica muy reconocible? (Turno #${history.length + 1})`;
+function syncCandidatePool(game: ActiveAkinatorGame, candidates?: string[]): void {
+  const rejectedLower = new Set(game.rejectedGuesses.map((g) => normalizeQuestionText(g)));
+  const source = candidates && candidates.length > 0 ? candidates : game.candidatePool;
+  const filtered = source
+    .map((name) => name.trim())
+    .filter((name) => name.length > 0 && !rejectedLower.has(normalizeQuestionText(name)));
+  game.candidatePool = Array.from(new Set(filtered)).slice(0, 12);
+}
+
+function detectRealityConstraint(game: ActiveAkinatorGame): "real" | "fictional" | null {
+  if (game.topic && /f[uú]tbol|deport|pol[ií]t|m[uú]sic|cantant|streamer|youtuber|hist[oó]ric/i.test(game.topic)) {
+    return "real";
+  }
+  if (game.topic && /anime|manga|videojueg|pokemon|pok[eé]mon|marvel|dc|caricatura|ficci[oó]n/i.test(game.topic)) {
+    return "fictional";
+  }
+  for (const h of game.history) {
+    const q = normalizeQuestionText(h.question);
+    if (q.includes("persona real") || q.includes("vida real")) {
+      if (h.answerCode === "yes") return "real";
+      if (h.answerCode === "no") return "fictional";
+    }
+    if ((q.includes("anime") || q.includes("videojueg") || q.includes("fictic")) && h.answerCode === "yes") {
+      return q.includes("fictic") || !q.includes("real") ? "fictional" : "real";
+    }
+  }
+  return null;
+}
+
+function pickFallbackQuestion(gameOrHistory: ActiveAkinatorGame | AkinatorHistoryEntry[]): string {
+  const history = Array.isArray(gameOrHistory) ? gameOrHistory : gameOrHistory.history;
+  const game = Array.isArray(gameOrHistory) ? null : gameOrHistory;
+  const reality = game ? detectRealityConstraint(game) : null;
+  const topic = game?.topic || "";
+
+  const next = FALLBACK_QUESTIONS.find((item) => {
+    if (isDuplicateQuestion(item.text, history)) return false;
+    if (topic && item.excludedTopics?.test(topic)) return false;
+    if (reality === "real" && item.requiresFictional) return false;
+    if (reality === "fictional" && item.requiresReal) return false;
+    return true;
+  });
+
+  if (next) return next.text;
+  const anyUnused = FALLBACK_QUESTIONS.find((item) => !isDuplicateQuestion(item.text, history));
+  return anyUnused?.text || `¿Tiene algún rasgo físico, apodo o frase icónica muy reconocible? (Turno #${history.length + 1})`;
 }
 
 function buildTurnPrompt(game: ActiveAkinatorGame, retryReason?: string): string {
@@ -222,14 +304,19 @@ function buildTurnPrompt(game: ActiveAkinatorGame, retryReason?: string): string
 
   const historyLines =
     game.history.length === 0
-      ? "(Sin preguntas previas: formulá una primera pregunta amplia de máxima ganancia de información, ej: real vs ficticio o categoría principal)"
+      ? "(Sin preguntas previas: proponé un pool inicial de 8 a 12 candidatos diversos y formulá una primera pregunta binaria amplia que parta ese pool casi al 50/50)"
       : game.history
           .map((h, i) => `${i + 1}. P: ${h.question} -> R: ${h.answerLabel}`)
           .join("\n");
 
+  const poolBlock =
+    game.candidatePool.length > 0
+      ? `Candidatos activos del turno anterior (filtrá los incompatibles con la última respuesta y agregá otros solo si quedan <2): ${game.candidatePool.join(", ")}.`
+      : "Candidatos activos: ninguno todavía (armá una lista de 8 a 12 candidatos compatibles en topCandidates).";
+
   const rejectedBlock =
     game.rejectedGuesses.length > 0
-      ? `Personajes YA DESCARTADOS (PROHIBIDO repetirlos): ${game.rejectedGuesses.join(", ")}.`
+      ? `Personajes YA DESCARTADOS (PROHIBIDO sugerirlos o incluirlos en topCandidates): ${game.rejectedGuesses.join(", ")}.`
       : "Personajes descartados: ninguno.";
 
   const topicBlock = game.topic
@@ -237,26 +324,28 @@ function buildTurnPrompt(game: ActiveAkinatorGame, retryReason?: string): string
     : "Temática libre: cualquier personaje real o ficticio conocido (celebridades, deportistas, anime, videojuegos, películas, series, música, memes, historia).";
 
   const constraintRule = mustGuess
-    ? `OBLIGATORIO: Alcanzaste el límite de ${AKINATOR_MAX_QUESTIONS} preguntas. Debés responder con "action":"guess" dando tu mejor candidato.`
+    ? `OBLIGATORIO: Alcanzaste el límite de ${AKINATOR_MAX_QUESTIONS} preguntas. Debés responder con "action":"guess" dando tu mejor candidato no descartado.`
     : !canGuess
-      ? `REGLA: Llevás ${game.questionCount} preguntas. Solo podés usar "action":"guess" si confidence >= 95; si no, usá "action":"ask".`
-      : `REGLA: Usá "action":"guess" solo cuando tengas confidence >= 85; si no, usá "action":"ask" para dividir a la mitad tus candidatos en topCandidates.`;
+      ? `REGLA: Llevás ${game.questionCount} preguntas. Solo podés usar "action":"guess" si quedaste con 1 solo candidato seguro y confidence >= 95; si no, usá "action":"ask".`
+      : `REGLA: Usá "action":"guess" solo cuando quede prácticamente 1 candidato claro y tengas confidence >= 88; mientras haya 2 o más candidatos plausibles, usá "action":"ask" para partir topCandidates a la mitad.`;
 
   const retryBlock = retryReason
     ? `CORRECCIÓN OBLIGATORIA: ${retryReason}`
     : "";
 
   return [
-    "Sos Empy-Akinator, un juego de adivinanza estilo Akinator en español rioplatense neutro.",
+    "Sos Empy-Akinator, un motor deductivo de Akinator en español rioplatense neutro.",
     topicBlock,
+    poolBlock,
     rejectedBlock,
-    "Historial de preguntas YA HECHAS (PROHIBIDO repetir o reformular cualquiera de estas preguntas):",
+    "Historial de preguntas y respuestas (PROHIBIDO repetir o reformular preguntas ya hechas):",
     historyLines,
+    "Criterio de filtrado: Si una respuesta fue 'No sé', 'Probablemente sí' o 'Probablemente no', NO elimines candidatos de forma absoluta por ese dato; ponderá probabilidad y preguntá otro rasgo independiente.",
     constraintRule,
     retryBlock,
-    "Estrategia: pensá internamente 2 a 4 posibles candidatos en topCandidates compatibles con TODAS las respuestas previas. Si hacés una pregunta, elegí una pregunta binaria (Sí/No) NUEVA de máximo 16 palabras que separe claramente esos candidatos.",
-    "Respondé ÚNICAMENTE con JSON puro válido (sin markdown, sin explicaciones):",
-    'Para preguntar: {"action":"ask","question":"¿Tu pregunta nueva?","topCandidates":["Candidato 1","Candidato 2"],"confidence":45}',
+    "Estrategia: mantené en topCandidates la lista depurada de candidatos compatibles (entre 1 y 12 nombres). Si elegís 'ask', formulá UNA pregunta binaria (Sí/No) NUEVA de máximo 16 palabras que divida tus topCandidates en ~50% Sí y ~50% No.",
+    "Respondé ÚNICAMENTE con JSON puro válido (sin markdown, sin texto extra):",
+    'Para preguntar: {"action":"ask","question":"¿Tu pregunta nueva?","topCandidates":["Candidato 1","Candidato 2","Candidato 3"],"confidence":55}',
     'Para adivinar: {"action":"guess","guessName":"Nombre Exacto","guessDescription":"Breve descripción en 1 línea","topCandidates":["Nombre Exacto"],"confidence":92}',
   ]
     .filter(Boolean)
@@ -266,31 +355,33 @@ function buildTurnPrompt(game: ActiveAkinatorGame, retryReason?: string): string
 function normalizeTurnDecision(
   rawDecision: AkinatorTurnResponse | null,
   game: ActiveAkinatorGame
-): { decision: AkinatorTurnResponse; usedFallback: boolean; duplicated: boolean } {
+): { decision: AkinatorTurnResponse; usedFallback: boolean; retryTag?: "invalid_json" | "duplicate" | "low_confidence_guess" } {
   const mustGuess = game.questionCount >= AKINATOR_MAX_QUESTIONS;
-  const rejectedLower = new Set(game.rejectedGuesses.map((g) => g.toLowerCase()));
+  const rejectedLower = new Set(game.rejectedGuesses.map((g) => normalizeQuestionText(g)));
+  const bestSurvivingCandidate =
+    game.candidatePool.find((c) => !rejectedLower.has(normalizeQuestionText(c))) || "Personaje misterioso";
 
   if (!rawDecision) {
     if (mustGuess) {
       return {
         decision: {
           action: "guess",
-          guessName: "Personaje misterioso",
-          guessDescription: "No logré cerrar un candidato seguro en estas preguntas.",
-          confidence: 35,
+          guessName: bestSurvivingCandidate,
+          guessDescription: "Mejor candidato restante al llegar al límite de preguntas.",
+          confidence: 45,
         },
         usedFallback: true,
-        duplicated: false,
+        retryTag: "invalid_json",
       };
     }
     return {
       decision: {
         action: "ask",
-        question: pickFallbackQuestion(game.history),
+        question: pickFallbackQuestion(game),
         confidence: Math.min(40, game.questionCount * 5),
       },
       usedFallback: true,
-      duplicated: false,
+      retryTag: "invalid_json",
     };
   }
 
@@ -298,35 +389,40 @@ function normalizeTurnDecision(
   if (
     rawDecision.action === "guess" &&
     rawDecision.guessName &&
-    rejectedLower.has(rawDecision.guessName.toLowerCase()) &&
+    rejectedLower.has(normalizeQuestionText(rawDecision.guessName)) &&
     !mustGuess
   ) {
     return {
       decision: {
         action: "ask",
-        question: pickFallbackQuestion(game.history),
+        question: pickFallbackQuestion(game),
         confidence: Math.min(60, rawDecision.confidence),
       },
       usedFallback: true,
-      duplicated: true,
+      retryTag: "duplicate",
     };
   }
 
   if (mustGuess && rawDecision.action !== "guess") {
+    const candidateName =
+      rawDecision.guessName ||
+      rawDecision.topCandidates?.find((c) => !rejectedLower.has(normalizeQuestionText(c))) ||
+      bestSurvivingCandidate;
     return {
       decision: {
         action: "guess",
-        guessName: rawDecision.guessName || rawDecision.topCandidates?.[0] || "Personaje misterioso",
+        guessName: candidateName,
         guessDescription: rawDecision.guessDescription || "Último intento al alcanzar el límite de preguntas.",
+        topCandidates: rawDecision.topCandidates,
         confidence: rawDecision.confidence,
       },
       usedFallback: false,
-      duplicated: false,
     };
   }
 
   if (rawDecision.action === "guess") {
-    if ((game.questionCount < 5 && rawDecision.confidence < 95) || (!mustGuess && rawDecision.confidence < 85)) {
+    const minConfidence = game.questionCount < 5 ? 95 : 88;
+    if (!mustGuess && rawDecision.confidence < minConfidence) {
       if (rawDecision.question && !isDuplicateQuestion(rawDecision.question, game.history)) {
         return {
           decision: {
@@ -336,17 +432,17 @@ function normalizeTurnDecision(
             confidence: rawDecision.confidence,
           },
           usedFallback: false,
-          duplicated: false,
         };
       }
       return {
         decision: {
           action: "ask",
-          question: pickFallbackQuestion(game.history),
+          question: pickFallbackQuestion(game),
+          topCandidates: rawDecision.topCandidates,
           confidence: rawDecision.confidence,
         },
         usedFallback: true,
-        duplicated: false,
+        retryTag: "low_confidence_guess",
       };
     }
 
@@ -354,15 +450,16 @@ function normalizeTurnDecision(
       return {
         decision: {
           action: "ask",
-          question: pickFallbackQuestion(game.history),
+          question: pickFallbackQuestion(game),
+          topCandidates: rawDecision.topCandidates,
           confidence: rawDecision.confidence,
         },
         usedFallback: true,
-        duplicated: false,
+        retryTag: "invalid_json",
       };
     }
 
-    return { decision: rawDecision, usedFallback: false, duplicated: false };
+    return { decision: rawDecision, usedFallback: false };
   }
 
   // action === "ask"
@@ -370,20 +467,21 @@ function normalizeTurnDecision(
     return {
       decision: {
         action: "ask",
-        question: pickFallbackQuestion(game.history),
+        question: pickFallbackQuestion(game),
+        topCandidates: rawDecision.topCandidates,
         confidence: rawDecision.confidence,
       },
       usedFallback: true,
-      duplicated: Boolean(rawDecision.question),
+      retryTag: rawDecision.question ? "duplicate" : "invalid_json",
     };
   }
 
-  return { decision: rawDecision, usedFallback: false, duplicated: false };
+  return { decision: rawDecision, usedFallback: false };
 }
 
 async function callTurnModel(game: ActiveAkinatorGame, retryReason?: string): Promise<AkinatorTurnResponse | null> {
   const prompt = buildTurnPrompt(game, retryReason);
-  const raw = await generateWithGemini(prompt, 480, retryReason ? 0.45 : 0.25, "akinator");
+  const raw = await generateAkinatorJson(prompt, 2048, retryReason ? 0.4 : 0.25, "akinator");
   if (!raw) return null;
   const json = extractJsonObject(raw);
   const parsed = AkinatorTurnResponseSchema.safeParse(json);
@@ -399,19 +497,23 @@ async function generateNextTurn(game: ActiveAkinatorGame): Promise<AkinatorTurnR
   const firstEval = normalizeTurnDecision(firstRaw, game);
 
   if (!firstEval.usedFallback) {
+    syncCandidatePool(game, firstEval.decision.topCandidates);
     return firstEval.decision;
   }
 
-  // Reintento automático si devolvió JSON inválido o repitió una pregunta
-  const retryReason = firstEval.duplicated
-    ? `La pregunta "${firstRaw?.question || firstRaw?.guessName || ""}" ya fue hecha o descartada. Formulá una pregunta TOTALMENTE diferente sobre otro atributo (época, origen, ocupación, universo, rasgo físico).`
-    : "Tu respuesta anterior no era JSON válido. Devolvé ÚNICAMENTE el objeto JSON pedido.";
+  let retryReason = "Tu respuesta anterior no era JSON válido. Devolvé ÚNICAMENTE el objeto JSON pedido.";
+  if (firstEval.retryTag === "duplicate") {
+    retryReason = `La pregunta o candidato "${firstRaw?.question || firstRaw?.guessName || ""}" ya fue hecho o descartado. Formulá una pregunta TOTALMENTE diferente sobre otro atributo (época, origen, ocupación, universo, rasgo físico).`;
+  } else if (firstEval.retryTag === "low_confidence_guess") {
+    retryReason = `Todavía no tenés confianza suficiente (${firstRaw?.confidence ?? 0}%) para arriesgar. Devolvé "action":"ask" con una pregunta binaria NUEVA que divida tus candidatos.`;
+  }
 
   const retryRaw = await callTurnModel(game, retryReason);
   const retryEval = normalizeTurnDecision(retryRaw, game);
   if (retryEval.usedFallback) {
     console.warn("[Akinator] Usando pregunta de respaldo tras reintento en turno", game.questionCount + 1);
   }
+  syncCandidatePool(game, retryEval.decision.topCandidates);
   return retryEval.decision;
 }
 
@@ -441,7 +543,7 @@ async function checkRevealConsistency(
     'Respondé SOLO JSON válido: {"coherent":true|false,"comment":"frase corta de máx 15 palabras"}',
   ].join("\n\n");
 
-  const raw = await generateWithGemini(prompt, 220, 0.15, "akinator");
+  const raw = await generateAkinatorJson(prompt, 900, 0.15, "akinator");
   if (!raw) {
     return { coherent: true, comment: "Me ganaron limpio esta ronda." };
   }
@@ -533,6 +635,7 @@ export async function startAkinatorGame(
     topic,
     phase: "asking",
     history: [],
+    candidatePool: [],
     rejectedGuesses: [],
     questionCount: 0,
     wrongGuessCount: 0,
@@ -547,7 +650,7 @@ export async function startAkinatorGame(
   try {
     const firstTurn = await generateNextTurn(game);
     game.questionCount = 1;
-    game.currentQuestion = firstTurn.question || pickFallbackQuestion([]);
+    game.currentQuestion = firstTurn.question || pickFallbackQuestion(game);
     game.isProcessingTurn = false;
     scheduleGameTimer(game, AKINATOR_TURN_TIMEOUT_MS);
     return { success: true, game };
@@ -595,10 +698,36 @@ export type AkinatorStepResult =
       allOnCooldown: boolean;
     };
 
+function applyTurnDecision(
+  game: ActiveAkinatorGame,
+  decision: AkinatorTurnResponse
+): Exclude<AkinatorStepResult, { ignored: true }> {
+  if (decision.action === "guess" && decision.guessName) {
+    game.phase = "guessing";
+    game.currentGuess = {
+      name: decision.guessName,
+      description: decision.guessDescription || "",
+      confidence: decision.confidence,
+    };
+    game.isProcessingTurn = false;
+    scheduleGameTimer(game, AKINATOR_TURN_TIMEOUT_MS);
+    return { ignored: false, type: "guess", game };
+  }
+
+  game.phase = "asking";
+  game.questionCount++;
+  game.currentQuestion = decision.question || pickFallbackQuestion(game);
+  game.currentGuess = undefined;
+  game.isProcessingTurn = false;
+  scheduleGameTimer(game, AKINATOR_TURN_TIMEOUT_MS);
+  return { ignored: false, type: "question", game };
+}
+
 export async function processAkinatorTurn(
   remoteJid: string,
   senderJid: string,
-  rawInput: string
+  rawInput: string,
+  turnContext?: AkinatorTurnContext
 ): Promise<AkinatorStepResult> {
   const game = activeAkinatorGames.get(remoteJid);
   if (!game) return { ignored: true };
@@ -606,8 +735,13 @@ export async function processAkinatorTurn(
     return { ignored: true, reason: "processing" };
   }
 
-  // Fase 3: cualquier participante de la ronda revela el personaje que pensaban
+  // Fase 3: en grupos exige citar al bot o usar !aki <nombre> para no capturar charla casual
   if (game.phase === "reveal") {
+    const isGroup = remoteJid.endsWith("@g.us");
+    if (isGroup && !turnContext?.isExplicitCommand && !turnContext?.isQuotedBot) {
+      return { ignored: true };
+    }
+
     const parsedReveal = AkinatorRevealSchema.safeParse(rawInput);
     if (!parsedReveal.success) {
       return { ignored: true };
@@ -653,7 +787,8 @@ export async function processAkinatorTurn(
     }
   }
 
-  const answerCode = parseAkinatorAnswer(rawInput);
+  const allowCasual = Boolean(turnContext?.isExplicitCommand || turnContext?.isQuotedBot);
+  const answerCode = parseAkinatorAnswer(rawInput, allowCasual);
   if (!answerCode) return { ignored: true };
 
   // Fase 2: el bot arriesgó un personaje y espera Sí / No
@@ -690,6 +825,7 @@ export async function processAkinatorTurn(
     game.isProcessingTurn = true;
     if (game.currentGuess?.name) {
       game.rejectedGuesses.push(game.currentGuess.name);
+      syncCandidatePool(game);
       game.history.push({
         question: `¿Tu personaje es ${game.currentGuess.name}?`,
         answerCode: "no",
@@ -711,25 +847,7 @@ export async function processAkinatorTurn(
 
     try {
       const nextTurn = await generateNextTurn(game);
-      if (nextTurn.action === "guess" && nextTurn.guessName) {
-        game.phase = "guessing";
-        game.currentGuess = {
-          name: nextTurn.guessName,
-          description: nextTurn.guessDescription || "",
-          confidence: nextTurn.confidence,
-        };
-        game.isProcessingTurn = false;
-        scheduleGameTimer(game, AKINATOR_TURN_TIMEOUT_MS);
-        return { ignored: false, type: "guess", game };
-      }
-
-      game.phase = "asking";
-      game.questionCount++;
-      game.currentQuestion = nextTurn.question || pickFallbackQuestion(game.history);
-      game.currentGuess = undefined;
-      game.isProcessingTurn = false;
-      scheduleGameTimer(game, AKINATOR_TURN_TIMEOUT_MS);
-      return { ignored: false, type: "question", game };
+      return applyTurnDecision(game, nextTurn);
     } catch (err) {
       game.isProcessingTurn = false;
       activeAkinatorGames.delete(remoteJid);
@@ -751,25 +869,7 @@ export async function processAkinatorTurn(
   game.isProcessingTurn = true;
   try {
     const decision = await generateNextTurn(game);
-    if (decision.action === "guess" && decision.guessName) {
-      game.phase = "guessing";
-      game.currentGuess = {
-        name: decision.guessName,
-        description: decision.guessDescription || "",
-        confidence: decision.confidence,
-      };
-      game.isProcessingTurn = false;
-      scheduleGameTimer(game, AKINATOR_TURN_TIMEOUT_MS);
-      return { ignored: false, type: "guess", game };
-    }
-
-    game.phase = "asking";
-    game.questionCount++;
-    game.currentQuestion = decision.question || pickFallbackQuestion(game.history);
-    game.currentGuess = undefined;
-    game.isProcessingTurn = false;
-    scheduleGameTimer(game, AKINATOR_TURN_TIMEOUT_MS);
-    return { ignored: false, type: "question", game };
+    return applyTurnDecision(game, decision);
   } catch (err) {
     game.isProcessingTurn = false;
     activeAkinatorGames.delete(remoteJid);

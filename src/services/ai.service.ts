@@ -784,6 +784,125 @@ export async function generateWithFlashLite(
 
 export const generateWithGemma = generateWithFlashLite;
 
+/**
+ * Pipeline dedicado para Akinator: prioriza Groq JSON mode (latencia <1s y 1000 RPD)
+ * con respaldo en Gemma 4 (14.4K RPD) y Gemini Flash-Lite.
+ */
+export async function generateAkinatorJson(
+  prompt: string,
+  maxTokens = 1024,
+  temperature = 0.25,
+  feature = "akinator"
+): Promise<string | null> {
+  if (process.env.GROQ_API_KEY && !isNearGroqLimit()) {
+    const groqModels = [
+      { model: "qwen/qwen3.8-27b", rpm: 30 },
+      { model: "openai/gpt-oss-120b", rpm: 10 },
+    ];
+    for (const gm of groqModels) {
+      if (!canUseModel(gm.model, gm.rpm, feature)) continue;
+      try {
+        const completion = await groq.chat.completions.create({
+          model: gm.model,
+          messages: [{ role: "user", content: prompt }],
+          response_format: { type: "json_object" },
+          temperature,
+          max_tokens: maxTokens,
+        });
+        if (completion.usage) {
+          trackTokens(
+            "groq",
+            gm.model,
+            completion.usage.prompt_tokens || 0,
+            completion.usage.completion_tokens || 0,
+            feature
+          );
+        }
+        const content = completion.choices[0]?.message?.content?.trim();
+        if (content) return content;
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        console.warn(`[Akinator AI] Error Groq ${gm.model}:`, msg);
+        if (msg.includes("429") || msg.includes("rate_limit") || msg.includes("503")) {
+          setModelCooldown(gm.model, 60 * 1000);
+        }
+      }
+    }
+  }
+
+  const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+  if (GEMINI_API_KEY) {
+    const gemmaModels = Array.from(
+      new Set([
+        process.env.AKINATOR_MODEL || "gemma-4-31b-it",
+        "gemma-4-26b-a4b-it",
+      ])
+    );
+    const gemmaThinkingLevel = process.env.AKINATOR_THINKING_LEVEL || "minimal";
+
+    for (const model of gemmaModels) {
+      if (!canUseModel(model, 30, feature)) continue;
+
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+        const payload: Record<string, any> = {
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature,
+            maxOutputTokens: Math.max(maxTokens, 1200),
+            thinkingConfig: { thinkingLevel: gemmaThinkingLevel },
+          },
+        };
+
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": GEMINI_API_KEY,
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(12000),
+        });
+
+        if (!res.ok) {
+          const errorBody = await res.text().catch(() => "");
+          console.warn(`[Akinator AI] HTTP ${res.status} con ${model}: ${errorBody.slice(0, 250)}`);
+          const cooldownMs = classifyHttpCooldownMs(res.status);
+          if (cooldownMs) setModelCooldown(model, cooldownMs);
+          continue;
+        }
+
+        const data = await res.json();
+        const parts = data.candidates?.[0]?.content?.parts || [];
+        const text = parts
+          .filter((p: any) => !p.thought && typeof p.text === "string")
+          .map((p: any) => p.text.trim())
+          .filter(Boolean)
+          .join("\n")
+          .trim();
+
+        if (text) {
+          if (data.usageMetadata) {
+            trackTokens(
+              "gemini",
+              model,
+              data.usageMetadata.promptTokenCount || 0,
+              data.usageMetadata.candidatesTokenCount || 0,
+              feature
+            );
+          }
+          return text;
+        }
+      } catch (err: any) {
+        console.warn(`[Akinator AI] Error con ${model}:`, err?.message || err);
+        setModelCooldown(model, 2 * 60 * 1000);
+      }
+    }
+  }
+
+  return generateWithGemini(prompt, Math.min(maxTokens, 900), temperature, feature);
+}
+
 export async function generateWithGemini(
   prompt: string,
   maxTokens = 600,

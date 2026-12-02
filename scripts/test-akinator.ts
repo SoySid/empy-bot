@@ -7,6 +7,7 @@ import {
   startAkinatorGame,
   processAkinatorTurn,
   cancelAkinatorGame,
+  getActiveAkinatorGame,
   isAkinatorGameActive,
   AKINATOR_BOT_GUESS_REWARD,
   AKINATOR_USER_WIN_REWARD_MIN,
@@ -27,6 +28,8 @@ async function runTests() {
   assert.equal(parseAkinatorAnswer("3"), "unknown");
   assert.equal(parseAkinatorAnswer("4"), "probably");
   assert.equal(parseAkinatorAnswer("5"), "probably_not");
+  assert.equal(parseAkinatorAnswer("obvio"), null);
+  assert.equal(parseAkinatorAnswer("obvio", true), "yes");
   assert.equal(parseAkinatorAnswer("hola chicos como va"), null);
 
   // 2. Sanitización de tema y extracción JSON con campos vacíos/null
@@ -93,6 +96,15 @@ async function runTests() {
       }
     }
   }
+
+  const activeBeforeCancel = getActiveAkinatorGame(groupJid);
+  assert.ok(activeBeforeCancel);
+  console.log("  • Pool de candidatos:", activeBeforeCancel.candidatePool.join(", ") || "(vacío)");
+
+  // Verificar que en fase reveal grupal no capture charla suelta sin citar al bot
+  activeBeforeCancel.phase = "reveal";
+  const unquotedReveal = await processAkinatorTurn(groupJid, otherJid, "jaja que malo");
+  assert.equal(unquotedReveal.ignored, true);
 
   const cancelled = cancelAkinatorGame(groupJid);
   assert.ok(cancelled);

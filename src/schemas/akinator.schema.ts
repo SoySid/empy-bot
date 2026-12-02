@@ -31,11 +31,15 @@ export const AkinatorTurnResponseSchema = z.object({
   guessName: optionalCleanString(100),
   guessDescription: optionalCleanString(180),
   topCandidates: z
-    .array(z.string().trim().min(1).max(80))
-    .max(5)
+    .array(z.string().trim().max(80))
+    .max(15)
     .nullable()
     .optional()
-    .transform((arr) => (Array.isArray(arr) ? arr : undefined)),
+    .transform((arr) => {
+      if (!Array.isArray(arr)) return undefined;
+      const cleaned = arr.map((s) => s.trim()).filter((s) => s.length > 0);
+      return cleaned.length > 0 ? Array.from(new Set(cleaned)).slice(0, 12) : undefined;
+    }),
   confidence: z.coerce.number().min(0).max(100),
 });
 
