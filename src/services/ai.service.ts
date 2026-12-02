@@ -802,12 +802,14 @@ export async function generateAkinatorJson(
     for (const gm of groqModels) {
       if (!canUseModel(gm.model, gm.rpm, feature)) continue;
       try {
+        const groqMaxTokens =
+          gm.model === "qwen/qwen3.8-27b" ? Math.min(maxTokens, 500) : maxTokens;
         const completion = await groq.chat.completions.create({
           model: gm.model,
           messages: [{ role: "user", content: prompt }],
           response_format: { type: "json_object" },
           temperature,
-          max_tokens: maxTokens,
+          max_tokens: groqMaxTokens,
         });
         if (completion.usage) {
           trackTokens(

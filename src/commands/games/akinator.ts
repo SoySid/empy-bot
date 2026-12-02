@@ -74,7 +74,7 @@ export async function dispatchAkinatorStepResult(
   if (res.type === "ask_reveal") {
     const text =
       `🤯 *¡ME GANARON!* (${res.game.questionCount} preguntas y ${res.game.wrongGuessCount} intentos fallidos)\n\n` +
-      `Respondan *citando este mensaje* o con \`!aki <personaje>\` para validar la ronda y cobrar el premio.`;
+      `Escriban en el chat *en qué personaje estaban pensando* para validar la ronda y cobrar el premio.`;
 
     await sock.sendMessage(remoteJid, { text }, { quoted: msg as any });
     return;
@@ -161,11 +161,9 @@ export const akinatorCommand: Command = {
       return;
     }
 
-    // Permitir responder mediante "!aki 1", "!aki si" o revelar con "!aki <personaje>"
+    // Permitir responder mediante "!aki 1", "!aki si", etc. a cualquier participante
     if (args.length > 0 && isAkinatorGameActive(remoteJid)) {
-      const stepRes = await processAkinatorTurn(remoteJid, senderJid, cleanText, {
-        isExplicitCommand: true,
-      });
+      const stepRes = await processAkinatorTurn(remoteJid, senderJid, cleanText);
       if (!stepRes.ignored) {
         await dispatchAkinatorStepResult(sock, remoteJid, msg, senderProfile, stepRes);
         return;

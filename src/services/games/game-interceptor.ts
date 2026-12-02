@@ -350,16 +350,7 @@ export async function interceptGameGuess(ctx: MessageContext): Promise<boolean> 
 
   // 9. ¿Hay partida de Akinator activa?
   if (isAkinatorGameActive(remoteJid)) {
-    const isQuotedBot = Boolean(
-      (ctx.botDigits && ctx.quotedParticipant.includes(ctx.botDigits)) ||
-      (ctx.botLidDigits && ctx.quotedParticipant.includes(ctx.botLidDigits)) ||
-      ctx.quotedSnippet.includes("AKINATOR") ||
-      ctx.quotedSnippet.includes("ME GANARON") ||
-      ctx.quotedSnippet.includes("CREO QUE LO TENGO")
-    );
-    const akiRes = await processAkinatorTurn(remoteJid, senderProfile.jid, cleanBody, {
-      isQuotedBot,
-    });
+    const akiRes = await processAkinatorTurn(remoteJid, senderProfile.jid, cleanBody);
     if (!akiRes.ignored) {
       await dispatchAkinatorStepResult(sock, remoteJid, msg, senderProfile, akiRes);
       return true;

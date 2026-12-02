@@ -10,11 +10,6 @@ import {
 
 export type AkinatorAnswerCode = "yes" | "no" | "unknown" | "probably" | "probably_not";
 
-export interface AkinatorTurnContext {
-  isExplicitCommand?: boolean;
-  isQuotedBot?: boolean;
-}
-
 export interface AkinatorHistoryEntry {
   question: string;
   answerCode: AkinatorAnswerCode;
@@ -108,10 +103,7 @@ export function getActiveAkinatorGame(remoteJid: string): ActiveAkinatorGame | u
  * Parsea la respuesta en fase de preguntas o adivinanza.
  * Devuelve null si el texto no corresponde a una respuesta válida (para no interferir con charla normal).
  */
-export function parseAkinatorAnswer(
-  rawText: string,
-  allowCasualFillers = false
-): AkinatorAnswerCode | null {
+export function parseAkinatorAnswer(rawText: string): AkinatorAnswerCode | null {
   const clean = rawText
     .trim()
     .toLowerCase()
@@ -122,39 +114,16 @@ export function parseAkinatorAnswer(
 
   if (!clean || clean.length > 32) return null;
 
-  if (
-    clean === "1" ||
-    clean === "si" ||
-    clean === "sip" ||
-    (allowCasualFillers && (clean === "obvio" || clean === "claro" || clean === "exacto"))
-  ) {
+  if (clean === "1" || clean === "si" || clean === "sip" || clean === "obvio" || clean === "claro" || clean === "exacto") {
     return "yes";
   }
-  if (
-    clean === "2" ||
-    clean === "no" ||
-    clean === "nop" ||
-    (allowCasualFillers && (clean === "nunca" || clean === "para nada"))
-  ) {
+  if (clean === "2" || clean === "no" || clean === "nop" || clean === "nunca" || clean === "para nada") {
     return "no";
   }
-  if (
-    clean === "3" ||
-    clean === "no se" ||
-    clean === "nose" ||
-    clean === "ns" ||
-    clean === "ni idea" ||
-    (allowCasualFillers && clean === "depende")
-  ) {
+  if (clean === "3" || clean === "no se" || clean === "nose" || clean === "ns" || clean === "ni idea" || clean === "depende") {
     return "unknown";
   }
-  if (
-    clean === "4" ||
-    clean === "probablemente" ||
-    clean === "probablemente si" ||
-    clean === "creo que si" ||
-    (allowCasualFillers && clean === "capaz")
-  ) {
+  if (clean === "4" || clean === "probablemente" || clean === "probablemente si" || clean === "creo que si" || clean === "capaz") {
     return "probably";
   }
   if (clean === "5" || clean === "probablemente no" || clean === "creo que no" || clean === "no creo") {
@@ -726,8 +695,7 @@ function applyTurnDecision(
 export async function processAkinatorTurn(
   remoteJid: string,
   senderJid: string,
-  rawInput: string,
-  turnContext?: AkinatorTurnContext
+  rawInput: string
 ): Promise<AkinatorStepResult> {
   const game = activeAkinatorGames.get(remoteJid);
   if (!game) return { ignored: true };
@@ -735,13 +703,8 @@ export async function processAkinatorTurn(
     return { ignored: true, reason: "processing" };
   }
 
-  // Fase 3: en grupos exige citar al bot o usar !aki <nombre> para no capturar charla casual
+  // Fase 3: cualquier participante de la ronda revela el personaje que pensaban
   if (game.phase === "reveal") {
-    const isGroup = remoteJid.endsWith("@g.us");
-    if (isGroup && !turnContext?.isExplicitCommand && !turnContext?.isQuotedBot) {
-      return { ignored: true };
-    }
-
     const parsedReveal = AkinatorRevealSchema.safeParse(rawInput);
     if (!parsedReveal.success) {
       return { ignored: true };
@@ -787,8 +750,7 @@ export async function processAkinatorTurn(
     }
   }
 
-  const allowCasual = Boolean(turnContext?.isExplicitCommand || turnContext?.isQuotedBot);
-  const answerCode = parseAkinatorAnswer(rawInput, allowCasual);
+  const answerCode = parseAkinatorAnswer(rawInput);
   if (!answerCode) return { ignored: true };
 
   // Fase 2: el bot arriesgó un personaje y espera Sí / No
