@@ -20,7 +20,6 @@ export const AUDIO_STICKER_MAX_SOURCE_BYTES = 20 * 1024 * 1024;
 export const AUDIO_STICKER_MIME = "audio/ogg; codecs=opus";
 
 export const MAX_STICKER_WEBP_BYTES = 500 * 1024;
-const TARGET_WEBP_PRE_EXIF_BYTES = 495 * 1024;
 const MAX_AUDIO_BYTES = 60 * 1024;
 const MIN_AUDIO_DURATION_SEC = 0.25;
 const TEMP_DIR = path.resolve(process.cwd(), "temp");
@@ -299,7 +298,7 @@ interface WebpPreset {
   fps: number;
   quality: number;
   compressionLevel: number;
-  contentSize: number;
+  renderSize: number;
 }
 
 async function encodeAnimatedWebp(
@@ -308,11 +307,12 @@ async function encodeAnimatedWebp(
   durationSec: number,
   preset: WebpPreset
 ): Promise<Buffer> {
-  const { fps, quality, compressionLevel, contentSize } = preset;
+  const { fps, quality, compressionLevel, renderSize } = preset;
+  // Si el bitrate exige bajar detalle, re-escalamos a 512x512 completo en vez de rellenar con bordes transparentes.
   const vf =
-    contentSize >= 512
+    renderSize >= 512
       ? `fps=${fps},scale=512:512:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=512:512,format=yuv420p,setsar=1`
-      : `fps=${fps},scale=${contentSize}:${contentSize}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${contentSize}:${contentSize},pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=yuva420p,setsar=1`;
+      : `fps=${fps},scale=${renderSize}:${renderSize}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${renderSize}:${renderSize},scale=512:512:flags=bilinear,format=yuv420p,setsar=1`;
 
   await runFfmpeg([
     "-loglevel",
@@ -359,25 +359,28 @@ export async function encodeBoundedAnimatedWebp(
   const presets: WebpPreset[] =
     safeDuration <= 4
       ? [
-          { fps: 15, quality: 40, compressionLevel: 1, contentSize: 512 },
-          { fps: 15, quality: 24, compressionLevel: 1, contentSize: 512 },
-          { fps: 12, quality: 16, compressionLevel: 1, contentSize: 512 },
-          { fps: 12, quality: 12, compressionLevel: 1, contentSize: 384 },
+          { fps: 15, quality: 40, compressionLevel: 1, renderSize: 512 },
+          { fps: 15, quality: 24, compressionLevel: 1, renderSize: 512 },
+          { fps: 12, quality: 16, compressionLevel: 1, renderSize: 512 },
+          { fps: 12, quality: 14, compressionLevel: 1, renderSize: 384 },
+          { fps: 10, quality: 10, compressionLevel: 2, renderSize: 256 },
         ]
       : safeDuration <= 7
       ? [
-          { fps: 15, quality: 24, compressionLevel: 1, contentSize: 512 },
-          { fps: 12, quality: 16, compressionLevel: 1, contentSize: 512 },
-          { fps: 10, quality: 12, compressionLevel: 1, contentSize: 512 },
-          { fps: 12, quality: 12, compressionLevel: 1, contentSize: 384 },
-          { fps: 10, quality: 10, compressionLevel: 2, contentSize: 384 },
+          { fps: 15, quality: 24, compressionLevel: 1, renderSize: 512 },
+          { fps: 12, quality: 16, compressionLevel: 1, renderSize: 512 },
+          { fps: 10, quality: 12, compressionLevel: 1, renderSize: 512 },
+          { fps: 12, quality: 12, compressionLevel: 1, renderSize: 384 },
+          { fps: 10, quality: 10, compressionLevel: 2, renderSize: 320 },
+          { fps: 8, quality: 8, compressionLevel: 2, renderSize: 256 },
         ]
       : [
-          { fps: 12, quality: 20, compressionLevel: 1, contentSize: 512 },
-          { fps: 10, quality: 12, compressionLevel: 1, contentSize: 512 },
-          { fps: 12, quality: 10, compressionLevel: 1, contentSize: 384 },
-          { fps: 10, quality: 10, compressionLevel: 1, contentSize: 384 },
-          { fps: 8, quality: 8, compressionLevel: 2, contentSize: 320 },
+          { fps: 12, quality: 20, compressionLevel: 1, renderSize: 512 },
+          { fps: 10, quality: 12, compressionLevel: 1, renderSize: 512 },
+          { fps: 10, quality: 10, compressionLevel: 1, renderSize: 384 },
+          { fps: 10, quality: 10, compressionLevel: 2, renderSize: 320 },
+          { fps: 8, quality: 8, compressionLevel: 2, renderSize: 256 },
+          { fps: 6, quality: 6, compressionLevel: 2, renderSize: 256 },
         ];
 
   const packName = exifMeta?.packName ?? "Empy-Bot";

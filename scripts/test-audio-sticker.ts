@@ -74,11 +74,11 @@ function readWireFields(buf: Uint8Array): WireField[] {
 function generateTestVideo(
   withAudio: boolean,
   durationSec = 3,
-  options?: { stereo44k?: boolean; highRes?: boolean }
+  options?: { stereo44k?: boolean; highRes?: boolean; size?: string }
 ): Buffer {
   const outPath = path.join(os.tmpdir(), `empy_sa_test_${Date.now()}_${withAudio ? "av" : "v"}_${durationSec}.mp4`);
   try {
-    const size = options?.highRes ? "640x640" : "480x480";
+    const size = options?.size ?? (options?.highRes ? "640x640" : "480x480");
     const videoSource = `testsrc2=size=${size}:rate=24:duration=${durationSec}`;
 
     const args = withAudio
@@ -130,6 +130,39 @@ function generateTestVideo(
   }
 }
 
+async function assertFullCanvasWebp(webpBuffer: Buffer, label: string): Promise<void> {
+  const meta = await sharp(webpBuffer, { animated: true }).metadata();
+  const width = meta.width;
+  const height = meta.pageHeight || meta.height;
+  assert.equal(width, 512, `${label}: ancho debe ser 512 (fue ${width})`);
+  assert.equal(height, 512, `${label}: alto debe ser 512 (fue ${height})`);
+
+  const { data } = await sharp(webpBuffer, { page: 0 })
+    .ensureAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const samplePoints: Array<[number, number]> = [
+    [0, 0],
+    [511, 0],
+    [0, 511],
+    [511, 511],
+    [256, 0],
+    [256, 511],
+    [0, 256],
+    [511, 256],
+  ];
+
+  for (const [x, y] of samplePoints) {
+    const alpha = data[(y * 512 + x) * 4 + 3];
+    assert.equal(
+      alpha,
+      255,
+      `${label}: borde transparente detectado en (${x},${y}) alpha=${alpha}`
+    );
+  }
+}
+
 async function runTests(): Promise<void> {
   console.log("1. Probando !sa con video largo (15s 640x640 + estéreo 44.1kHz -> recorte <= 10s, WebP <= 500KB, OGG <= 60KB)...");
   const longAvVideo = generateTestVideo(true, 15, { stereo44k: true, highRes: true });
@@ -146,6 +179,7 @@ async function runTests(): Promise<void> {
   );
 
   const meta = await sharp(prepared.webpBuffer, { animated: true }).metadata();
+  await assertFullCanvasWebp(prepared.webpBuffer, "!sa 15s");
   const totalWebpMs = (meta.delay || []).reduce((acc, d) => acc + d, 0);
   const effectiveFps = (meta.pages || 0) / (totalWebpMs / 1000);
   assert.ok(
@@ -187,12 +221,30 @@ async function runTests(): Promise<void> {
     `El WebP de !s debe pesar <= 500 KB (fue ${(sWebp.length / 1024).toFixed(1)} KB)`
   );
   const sMeta = await sharp(sWebp, { animated: true }).metadata();
+  await assertFullCanvasWebp(sWebp, "!s 15s");
   const sTotalMs = (sMeta.delay || []).reduce((acc, d) => acc + d, 0);
   assert.ok(
     sTotalMs >= 9000 && sTotalMs <= 10050,
     `Duración visual de !s (${sTotalMs}ms) debe quedar recortada al máximo (~9.8s, <= 10s)`
   );
   console.log(`   OK !s: WebP=${(sWebp.length / 1024).toFixed(1)}KB (${sTotalMs}ms)`);
+
+  console.log("1c. Probando videos vertical (9:16) y horizontal (16:9) -> 512x512 completo sin bordes transparentes...");
+  for (const [aspectLabel, size] of [
+    ["9:16", "360x640"],
+    ["16:9", "640x360"],
+  ] as const) {
+    const aspectVid = generateTestVideo(true, 8, { size });
+    const aspectSticker = await extractAudioStickerFromVideo(aspectVid, 8);
+    assert.ok(
+      aspectSticker.webpBuffer.length <= MAX_STICKER_WEBP_BYTES,
+      `${aspectLabel}: WebP debe pesar <= 500 KB`
+    );
+    await assertFullCanvasWebp(aspectSticker.webpBuffer, `!sa ${aspectLabel}`);
+    console.log(
+      `   OK ${aspectLabel}: WebP=${(aspectSticker.webpBuffer.length / 1024).toFixed(1)}KB 512x512 sin padding`
+    );
+  }
 
   console.log("2. Probando rechazo de video sin audio...");
   const silentVideo = generateTestVideo(false);
