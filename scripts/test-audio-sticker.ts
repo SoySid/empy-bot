@@ -74,12 +74,13 @@ function readWireFields(buf: Uint8Array): WireField[] {
 function generateTestVideo(
   withAudio: boolean,
   durationSec = 3,
-  options?: { stereo44k?: boolean; highRes?: boolean; size?: string }
+  options?: { stereo44k?: boolean; highRes?: boolean; size?: string; rate?: number }
 ): Buffer {
   const outPath = path.join(os.tmpdir(), `empy_sa_test_${Date.now()}_${withAudio ? "av" : "v"}_${durationSec}.mp4`);
   try {
     const size = options?.size ?? (options?.highRes ? "640x640" : "480x480");
-    const videoSource = `testsrc2=size=${size}:rate=24:duration=${durationSec}`;
+    const rate = options?.rate ?? 24;
+    const videoSource = `testsrc2=size=${size}:rate=${rate}:duration=${durationSec}`;
 
     const args = withAudio
       ? [
@@ -245,6 +246,25 @@ async function runTests(): Promise<void> {
       `   OK ${aspectLabel}: WebP=${(aspectSticker.webpBuffer.length / 1024).toFixed(1)}KB 512x512 sin padding`
     );
   }
+
+  console.log("1d. Probando video corto 3s @ 30fps -> alta fluidez (>= 20 fps) y WebP <= 500KB...");
+  const smoothVid = generateTestVideo(true, 3, { rate: 30, size: "480x480" });
+  const smoothSticker = await extractAudioStickerFromVideo(smoothVid, 3);
+  assert.ok(
+    smoothSticker.webpBuffer.length <= MAX_STICKER_WEBP_BYTES,
+    `3s @ 30fps: WebP debe pesar <= 500 KB (fue ${(smoothSticker.webpBuffer.length / 1024).toFixed(1)} KB)`
+  );
+  await assertFullCanvasWebp(smoothSticker.webpBuffer, "!sa 3s 30fps");
+  const smoothMeta = await sharp(smoothSticker.webpBuffer, { animated: true }).metadata();
+  const smoothMs = (smoothMeta.delay || []).reduce((acc, d) => acc + d, 0);
+  const smoothFps = (smoothMeta.pages || 0) / (smoothMs / 1000);
+  assert.ok(
+    smoothFps >= 20,
+    `3s @ 30fps debe lograr >= 20 fps (fue ${smoothFps.toFixed(1)} fps)`
+  );
+  console.log(
+    `   OK 3s @ 30fps: WebP=${(smoothSticker.webpBuffer.length / 1024).toFixed(1)}KB (${smoothMs}ms @ ${smoothFps.toFixed(1)}fps)`
+  );
 
   console.log("2. Probando rechazo de video sin audio...");
   const silentVideo = generateTestVideo(false);

@@ -266,7 +266,7 @@ async function runFfmpeg(args: string[]): Promise<{ stdout: string; stderr: stri
   });
 }
 
-export async function probeDurationSeconds(filePath: string): Promise<number | null> {
+async function probeVideoMeta(filePath: string): Promise<{ durationSec: number | null; fps: number | null }> {
   try {
     await execFileAsync(ffmpegInstaller.path, ["-hide_banner", "-i", filePath], {
       windowsHide: true,
@@ -274,18 +274,42 @@ export async function probeDurationSeconds(filePath: string): Promise<number | n
     });
   } catch (err: any) {
     const stderr = String(err?.stderr || "");
-    const match = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
-    if (match) {
-      const hours = Number(match[1]);
-      const minutes = Number(match[2]);
-      const secs = Number(match[3]);
+    let durationSec: number | null = null;
+    const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+    if (durMatch) {
+      const hours = Number(durMatch[1]);
+      const minutes = Number(durMatch[2]);
+      const secs = Number(durMatch[3]);
       const total = hours * 3600 + minutes * 60 + secs;
       if (Number.isFinite(total) && total > 0) {
-        return total;
+        durationSec = total;
       }
     }
+
+    let fps: number | null = null;
+    const videoLine = stderr
+      .split(/\r?\n/)
+      .find((line) => /Stream\s+#\d+:\d+.*Video:/i.test(line));
+    if (videoLine) {
+      const fpsMatch =
+        videoLine.match(/,\s*(\d+(?:\.\d+)?)\s*fps\b/i) ||
+        videoLine.match(/,\s*(\d+(?:\.\d+)?)\s*tbr\b/i);
+      if (fpsMatch) {
+        const parsedFps = Number(fpsMatch[1]);
+        if (Number.isFinite(parsedFps) && parsedFps > 0) {
+          fps = parsedFps;
+        }
+      }
+    }
+
+    return { durationSec, fps };
   }
-  return null;
+  return { durationSec: null, fps: null };
+}
+
+export async function probeDurationSeconds(filePath: string): Promise<number | null> {
+  const meta = await probeVideoMeta(filePath);
+  return meta.durationSec;
 }
 
 export interface StickerExifMeta {
@@ -347,7 +371,7 @@ async function encodeAnimatedWebp(
 
 /**
  * Codifica un WebP animado 512x512 con chunk EXIF garantizando peso <= 500 KB,
- * priorizando fluidez (>= 10-15 fps) y pocas pasadas de CPU según duración.
+ * priorizando la mayor fluidez posible (hasta 30 fps) según duración y FPS origen.
  */
 export async function encodeBoundedAnimatedWebp(
   inputPath: string,
@@ -356,44 +380,68 @@ export async function encodeBoundedAnimatedWebp(
   exifMeta?: StickerExifMeta
 ): Promise<Buffer> {
   const safeDuration = Math.max(0.5, Math.min(STICKER_EFFECTIVE_MAX_SEC, durationSec));
-  const presets: WebpPreset[] =
+  const { fps: sourceFps } = await probeVideoMeta(inputPath);
+  const maxFps =
+    sourceFps && Number.isFinite(sourceFps)
+      ? Math.min(30, Math.max(12, Math.round(sourceFps)))
+      : 30;
+
+  const basePresets: WebpPreset[] =
     safeDuration <= 4
       ? [
-          { fps: 15, quality: 40, compressionLevel: 1, renderSize: 512 },
-          { fps: 15, quality: 24, compressionLevel: 1, renderSize: 512 },
-          { fps: 12, quality: 16, compressionLevel: 1, renderSize: 512 },
-          { fps: 12, quality: 14, compressionLevel: 1, renderSize: 384 },
-          { fps: 10, quality: 10, compressionLevel: 2, renderSize: 256 },
+          { fps: 30, quality: 32, compressionLevel: 1, renderSize: 512 },
+          { fps: 30, quality: 20, compressionLevel: 1, renderSize: 384 },
+          { fps: 24, quality: 20, compressionLevel: 1, renderSize: 384 },
+          { fps: 24, quality: 14, compressionLevel: 1, renderSize: 320 },
+          { fps: 18, quality: 12, compressionLevel: 2, renderSize: 256 },
+          { fps: 12, quality: 8, compressionLevel: 2, renderSize: 256 },
         ]
       : safeDuration <= 7
       ? [
-          { fps: 15, quality: 24, compressionLevel: 1, renderSize: 512 },
-          { fps: 12, quality: 16, compressionLevel: 1, renderSize: 512 },
-          { fps: 10, quality: 12, compressionLevel: 1, renderSize: 512 },
-          { fps: 12, quality: 12, compressionLevel: 1, renderSize: 384 },
-          { fps: 10, quality: 10, compressionLevel: 2, renderSize: 320 },
-          { fps: 8, quality: 8, compressionLevel: 2, renderSize: 256 },
+          { fps: 24, quality: 24, compressionLevel: 1, renderSize: 512 },
+          { fps: 24, quality: 16, compressionLevel: 1, renderSize: 384 },
+          { fps: 20, quality: 14, compressionLevel: 1, renderSize: 320 },
+          { fps: 18, quality: 12, compressionLevel: 2, renderSize: 256 },
+          { fps: 14, quality: 10, compressionLevel: 2, renderSize: 256 },
+          { fps: 10, quality: 8, compressionLevel: 2, renderSize: 256 },
         ]
       : [
-          { fps: 12, quality: 20, compressionLevel: 1, renderSize: 512 },
-          { fps: 10, quality: 12, compressionLevel: 1, renderSize: 512 },
-          { fps: 10, quality: 10, compressionLevel: 1, renderSize: 384 },
-          { fps: 10, quality: 10, compressionLevel: 2, renderSize: 320 },
-          { fps: 8, quality: 8, compressionLevel: 2, renderSize: 256 },
-          { fps: 6, quality: 6, compressionLevel: 2, renderSize: 256 },
+          { fps: 20, quality: 18, compressionLevel: 1, renderSize: 384 },
+          { fps: 18, quality: 14, compressionLevel: 1, renderSize: 320 },
+          { fps: 16, quality: 12, compressionLevel: 2, renderSize: 256 },
+          { fps: 14, quality: 10, compressionLevel: 2, renderSize: 256 },
+          { fps: 10, quality: 8, compressionLevel: 2, renderSize: 256 },
+          { fps: 8, quality: 6, compressionLevel: 2, renderSize: 256 },
         ];
+
+  const resolvedPresets: WebpPreset[] = [];
+  const seenPreset = new Set<string>();
+  for (const p of basePresets) {
+    const clampedFps = Math.min(p.fps, maxFps);
+    const key = `${clampedFps}:${p.quality}:${p.renderSize}`;
+    if (seenPreset.has(key)) continue;
+    seenPreset.add(key);
+    resolvedPresets.push({ ...p, fps: clampedFps });
+  }
 
   const packName = exifMeta?.packName ?? "Empy-Bot";
   const publisher = exifMeta?.publisher ?? "Empy Sound";
   const emojis = exifMeta?.emojis ?? [DEFAULT_EMOJI];
 
   let lastSize = 0;
-  for (const preset of presets) {
+  for (let i = 0; i < resolvedPresets.length; i++) {
+    const preset = resolvedPresets[i];
     const rawWebp = await encodeAnimatedWebp(inputPath, outputPath, safeDuration, preset);
     const withExif = injectWebpExif(rawWebp, packName, publisher, emojis);
     lastSize = withExif.length;
     if (withExif.length <= MAX_STICKER_WEBP_BYTES) {
+      console.log(
+        `[AudioSticker] WebP listo: ${(withExif.length / 1024).toFixed(1)}KB @ ${preset.fps}fps (q=${preset.quality}, src=${preset.renderSize}px)`
+      );
       return withExif;
+    }
+    if (withExif.length > MAX_STICKER_WEBP_BYTES * 1.9 && i + 2 < resolvedPresets.length) {
+      i++;
     }
   }
 

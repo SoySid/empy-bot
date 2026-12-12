@@ -10,6 +10,22 @@ import axios from "axios";
 
 const URL_REGEX = /(https?:\/\/[^\s]+)/gi;
 
+function unwrapQuotedLayers(raw: any, depth = 0): any {
+  if (!raw || typeof raw !== "object" || depth > 5) return raw;
+  const inner =
+    raw.ephemeralMessage?.message ||
+    raw.viewOnceMessage?.message ||
+    raw.viewOnceMessageV2?.message ||
+    raw.viewOnceMessageV2Extension?.message ||
+    raw.documentWithCaptionMessage?.message ||
+    raw.editedMessage?.message ||
+    raw.associatedChildMessage?.message;
+  if (inner && inner !== raw) {
+    return unwrapQuotedLayers(inner, depth + 1);
+  }
+  return raw;
+}
+
 function extractTargetUrl(ctx: CommandContext): string | null {
   // 1. Si el usuario pasó un link en los argumentos o texto directo:
   const directText = `${ctx.cleanText || ""} ${ctx.body || ""}`;
@@ -21,12 +37,7 @@ function extractTargetUrl(ctx: CommandContext): string | null {
   // 2. Si el usuario está respondiendo/citando a un mensaje con link:
   const rawQuoted: any = ctx.quotedMsg;
   if (rawQuoted) {
-    const unwrapQuoted =
-      rawQuoted?.ephemeralMessage?.message ||
-      rawQuoted?.viewOnceMessage?.message ||
-      rawQuoted?.viewOnceMessageV2?.message ||
-      rawQuoted?.documentWithCaptionMessage?.message ||
-      rawQuoted;
+    const unwrapQuoted = unwrapQuotedLayers(rawQuoted);
 
     const extText = unwrapQuoted?.extendedTextMessage;
     const candidates = [

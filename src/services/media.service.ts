@@ -555,25 +555,53 @@ async function downloadStreamChunked(url: string, contentLength: number, userAge
   return Buffer.concat(buffers);
 }
 
+const ALLOWED_AUDIO_CONTAINER_EXTS = new Set([
+  "m4a",
+  "mp4",
+  "mp3",
+  "webm",
+  "ogg",
+  "opus",
+  "aac",
+  "ts",
+  "mkv",
+]);
+
 async function convertBufferToMp3(inputBuffer: Buffer, ext = "m4a"): Promise<Buffer> {
   if (!fs.existsSync(TEMP_DIR)) {
     fs.mkdirSync(TEMP_DIR, { recursive: true });
   }
+  const cleanExt = ext.replace(/^\./, "").toLowerCase();
   const isMp4Container =
     inputBuffer.length >= 8 && inputBuffer.subarray(4, 8).toString("ascii") === "ftyp";
-  const safeExt = !isMp4Container ? "webm" : ext === "mp4" ? "mp4" : "m4a";
+  const safeExt = isMp4Container
+    ? cleanExt === "mp4"
+      ? "mp4"
+      : "m4a"
+    : ALLOWED_AUDIO_CONTAINER_EXTS.has(cleanExt)
+      ? cleanExt
+      : "bin";
   const id = `aud_conv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const inPath = path.join(TEMP_DIR, `${id}.${safeExt}`);
   const outPath = path.join(TEMP_DIR, `${id}_out.m4a`);
 
   try {
     fs.writeFileSync(inPath, inputBuffer);
-    const codecArgs = isMp4Container
-      ? ["-c:a", "copy"]
-      : ["-c:a", "aac", "-b:a", "128k"];
+    if (isMp4Container) {
+      try {
+        await execFileAsync(
+          FFMPEG_PATH,
+          ["-y", "-nostdin", "-loglevel", "error", "-i", inPath, "-vn", "-c:a", "copy", "-movflags", "+faststart", "-f", "ipod", outPath],
+          { timeout: 45000 }
+        );
+        const copied = fs.readFileSync(outPath);
+        if (copied.length > 0) return copied;
+      } catch {}
+    }
+
     await execFileAsync(
       FFMPEG_PATH,
-      ["-y", "-nostdin", "-loglevel", "error", "-i", inPath, "-vn", ...codecArgs, "-movflags", "+faststart", "-f", "ipod", outPath],
+      ["-y", "-nostdin", "-loglevel", "error", "-i", inPath, "-vn", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-f", "ipod", outPath],
       { timeout: 45000 }
     );
     return fs.readFileSync(outPath);
@@ -585,6 +613,26 @@ async function convertBufferToMp3(inputBuffer: Buffer, ext = "m4a"): Promise<Buf
       if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
     } catch {}
   }
+}
+
+async function normalizePlayableAudioBuffer(
+  buffer: Buffer,
+  ext: string
+): Promise<{ buffer: Buffer; mimetype: string; fileExt: string }> {
+  const lowerExt = ext.replace(/^\./, "").toLowerCase();
+  const isMpegTs = buffer.length > 188 && buffer[0] === 0x47 && buffer[188] === 0x47;
+  const isValidMp3 =
+    lowerExt === "mp3" &&
+    !isMpegTs &&
+    (buffer.subarray(0, 3).toString("ascii") === "ID3" ||
+      (buffer.length >= 2 && buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0));
+
+  if (isValidMp3) {
+    return { buffer, mimetype: "audio/mpeg", fileExt: "mp3" };
+  }
+
+  const cleanBuf = await convertBufferToMp3(buffer, lowerExt);
+  return { buffer: cleanBuf, mimetype: "audio/mp4", fileExt: "m4a" };
 }
 
 async function muxVideoAndAudioToMp4(videoBuffer: Buffer, audioBuffer: Buffer): Promise<Buffer> {
@@ -1225,19 +1273,26 @@ async function runYtDlpYouTubeAttempt(options: {
   }
 }
 
-function cleanYouTubeTitleForSearch(rawTitle: string, rawAuthor?: string): string {
+export function cleanYouTubeTitleForSearch(rawTitle: string, rawAuthor?: string): string {
   const cleaned = rawTitle
     .replace(/[\(\[]\s*(?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|video\s*oficial|audio\s*oficial|letra|lyrics?|4k\s*remaster|hd|hq|remastered(?:\s*\d{4})?|prod\.?\s*by[^\)\]]*)\s*[\)\]]/gi, " ")
     .replace(/\s*\|\s*[^|]+$/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 
+  const isOfficialChannel = /\s*-\s*Topic$/i.test(rawAuthor || "") || /VEVO$/i.test(rawAuthor || "");
+  const hasArtistSeparator = /\s[-–—]\s/.test(cleaned);
+
   const author = (rawAuthor || "")
     .replace(/\s*-\s*Topic$/i, "")
     .replace(/VEVO$/i, "")
     .trim();
 
-  if (author && !cleaned.toLowerCase().includes(author.toLowerCase())) {
+  if (
+    author &&
+    !cleaned.toLowerCase().includes(author.toLowerCase()) &&
+    (isOfficialChannel || !hasArtistSeparator)
+  ) {
     return `${author} ${cleaned}`.slice(0, 120).trim();
   }
   return cleaned.slice(0, 120).trim();
@@ -1287,31 +1342,81 @@ async function getSoundCloudClientId(): Promise<string> {
   return "";
 }
 
-async function resolveSoundCloudDirectUrl(searchQuery: string): Promise<{ url: string; title?: string } | null> {
+const SC_VARIANT_PENALTY_RE =
+  /\b(?:cover|karaoke|instrumental|tributo|tribute|remix|nightcore|sped\s*up|slowed|8d|live|en\s*vivo|ac[uú]stic[oa]?|acoustic|mashup|parody|parodia)\b/i;
+
+function scoreSoundCloudTrack(track: any, searchQuery: string): number {
+  let score = 0;
+  const title = String(track?.title || "");
+  const permalink = String(track?.permalink_url || "");
+  const username = String(track?.user?.username || "");
+  const combinedText = `${title} ${username} ${permalink}`.toLowerCase();
+
+  if (SC_VARIANT_PENALTY_RE.test(combinedText) && !SC_VARIANT_PENALTY_RE.test(searchQuery)) {
+    score -= 40;
+  }
+
+  const transcodings: any[] = Array.isArray(track?.media?.transcodings) ? track.media.transcodings : [];
+  if (transcodings.some((t) => t?.format?.protocol === "progressive")) {
+    score += 25;
+  }
+
+  const dur = Number(track?.duration || 0);
+  if (dur >= 60_000 && dur <= 480_000) {
+    score += 10;
+  } else if (dur > 500_000) {
+    score -= 10;
+  }
+
+  const normText = `${title} ${username}`.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const queryTokens = searchQuery
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3);
+  for (const tok of queryTokens) {
+    if (normText.includes(tok)) {
+      score += 4;
+    }
+  }
+
+  return score;
+}
+
+async function resolveSoundCloudDirectUrls(searchQuery: string): Promise<Array<{ url: string; title?: string }>> {
   const clientId = await getSoundCloudClientId();
-  if (!clientId) return null;
+  if (!clientId) return [];
 
   try {
     const res = await axios.get("https://api-v2.soundcloud.com/search/tracks", {
-      params: { q: searchQuery, client_id: clientId, limit: 8 },
+      params: { q: searchQuery, client_id: clientId, limit: 12 },
       timeout: 5000,
       headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
     });
     const tracks: any[] = Array.isArray(res.data?.collection) ? res.data.collection : [];
-    const fullTrack =
-      tracks.find((tr) => tr?.permalink_url && tr.policy !== "SNIP" && tr.duration > 45000 && tr.duration < 900000) ||
-      tracks.find((tr) => tr?.permalink_url && tr.policy !== "SNIP" && tr.duration < 900000);
+    const eligible = tracks.filter(
+      (tr) =>
+        tr?.permalink_url &&
+        isSafePublicUrl(tr.permalink_url) &&
+        tr.policy !== "SNIP" &&
+        tr.duration > 30000 &&
+        tr.duration < 900000
+    );
 
-    if (fullTrack?.permalink_url && isSafePublicUrl(fullTrack.permalink_url)) {
-      return { url: fullTrack.permalink_url, title: fullTrack.title };
-    }
+    eligible.sort((a, b) => scoreSoundCloudTrack(b, searchQuery) - scoreSoundCloudTrack(a, searchQuery));
+
+    return eligible.slice(0, 2).map((tr) => ({
+      url: tr.permalink_url,
+      title: tr.title,
+    }));
   } catch (err: any) {
     if (err?.response?.status === 401 || err?.response?.status === 403) {
       cachedScClientId = "";
       cachedScClientIdExpiry = 0;
     }
   }
-  return null;
+  return [];
 }
 
 async function runSoundCloudSearchAttempt(
@@ -1330,7 +1435,7 @@ async function runSoundCloudSearchAttempt(
     "--no-warnings",
     "--max-filesize", "50M",
     "-N", "4",
-    "-f", "ba[ext=mp3]/ba[ext=m4a]/ba",
+    "-f", "ba[protocol!=m3u8_native][protocol!=m3u8][ext=mp3]/ba[ext=mp3]/ba[ext=m4a]/ba",
     "--max-downloads", "1",
     "--print", "after_move:%(title)s",
     "-o", outPattern,
@@ -1367,15 +1472,22 @@ async function runSoundCloudSearchAttempt(
       return null;
     }
 
-    const buffer = fs.readFileSync(downloadedPath);
+    const rawBuffer = fs.readFileSync(downloadedPath);
+    const normalized = await normalizePlayableAudioBuffer(rawBuffer, path.extname(files[0]));
+    if (normalized.buffer.length <= 1024 || normalized.buffer.length > MAX_WHATSAPP_BYTES) {
+      return null;
+    }
+
     const scTitle = stdout ? stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)[0] : undefined;
     const finalTitle = displayTitle || scTitle || searchQuery;
 
     return {
-      buffer,
+      buffer: normalized.buffer,
       type: "audio",
       title: finalTitle,
       caption: defaultCaption || finalTitle,
+      mimetype: normalized.mimetype,
+      fileExt: normalized.fileExt,
     };
   } catch (readErr: any) {
     console.warn("[Media Service] Error leyendo audio de SoundCloud:", readErr?.message || readErr);
@@ -1413,13 +1525,13 @@ async function downloadAudioViaSoundCloudFallback(
   }
 
   console.log(`[Media Service] Buscando audio alternativo en SoundCloud para: "${searchQuery}"`);
-  const resolved = await resolveSoundCloudDirectUrl(searchQuery);
-  if (resolved) {
+  const candidates = await resolveSoundCloudDirectUrls(searchQuery);
+  for (const candidate of candidates) {
     const directRes = await runSoundCloudSearchAttempt(
       binaryPath,
       searchQuery,
-      resolved.url,
-      displayTitle || resolved.title,
+      candidate.url,
+      displayTitle || candidate.title,
       defaultCaption
     );
     if (directRes) return directRes;
@@ -1427,6 +1539,9 @@ async function downloadAudioViaSoundCloudFallback(
 
   return await runSoundCloudSearchAttempt(binaryPath, searchQuery, undefined, displayTitle, defaultCaption);
 }
+
+let ytCookiesDegradedUntil = 0;
+const YT_COOKIES_COOLDOWN_MS = 30 * 60 * 1000;
 
 async function downloadYouTubeWithYtDlp(
   input: string,
@@ -1474,10 +1589,10 @@ async function downloadYouTubeWithYtDlp(
 
   const target = ytId ? `https://www.youtube.com/watch?v=${ytId}` : isUrl ? trimmed : `ytsearch1:${trimmed}`;
   const cookiesPath = ensureCookiesFile();
-  const useCookies = hasUsableYouTubeCookies(cookiesPath);
+  const useCookies = hasUsableYouTubeCookies(cookiesPath) && Date.now() >= ytCookiesDegradedUntil;
   const hasProxy = getYtDlpProxyArgs().length > 0;
 
-  // Si YouTube ya rechazó ytdl-core + InnerTube en modo audio sin cookies ni proxy,
+  // Si YouTube ya rechazó ytdl-core + InnerTube en modo audio sin cookies útiles ni proxy,
   // saltamos directo a SoundCloud para no gastar 30-50s contra el bot-wall de YouTube.
   if (audioOnly && ytId && !useCookies && !hasProxy) {
     const scEarly = await downloadAudioViaSoundCloudFallback(trimmed, ytId, binaryPath, defaultCaption);
@@ -1497,16 +1612,23 @@ async function downloadYouTubeWithYtDlp(
 
   const firstStderr = attempt.stderr || "";
   const blockedByVerification = firstStderr.includes("Sign in to confirm") || firstStderr.includes("bot");
-  if (useCookies && blockedByVerification) {
-    console.warn("[Media Service] yt-dlp con cookies falló por verificación; reintentando sin cookies con PO token...");
-    attempt = await runYtDlpYouTubeAttempt({
-      binaryPath,
-      target,
-      audioOnly,
-      poToken: ytId ? await mintPoTokenForVideo(ytId) : null,
-      defaultCaption,
-    });
-    if (attempt.result) return attempt.result;
+  const timedOutWithCookies = Boolean(attempt.error?.killed) || /timed? ?out|ETIMEDOUT/i.test(firstStderr);
+
+  if (useCookies && (blockedByVerification || timedOutWithCookies)) {
+    ytCookiesDegradedUntil = Date.now() + YT_COOKIES_COOLDOWN_MS;
+    console.warn(
+      "[Media Service] yt-dlp con cookies falló o hizo timeout; pausando cookies de YouTube 30m y pasando a respaldo."
+    );
+    if (!audioOnly) {
+      attempt = await runYtDlpYouTubeAttempt({
+        binaryPath,
+        target,
+        audioOnly,
+        poToken: ytId ? await mintPoTokenForVideo(ytId) : null,
+        defaultCaption,
+      });
+      if (attempt.result) return attempt.result;
+    }
   }
 
   const stderr = attempt.stderr || "";
@@ -1664,11 +1786,79 @@ export async function downloadTwitter(rawUrl: string): Promise<MediaDownloadResu
   return dlResult;
 }
 
+function getInstagramCookieHeader(): string {
+  const cookiesPath = ensureCookiesFile();
+  const pairs: string[] = [];
+  const seen = new Set<string>();
+
+  const addPair = (name: string, val: string) => {
+    const cleanName = name.trim();
+    const cleanVal = val.trim();
+    if (!cleanName || !cleanVal || seen.has(cleanName)) return;
+    seen.add(cleanName);
+    pairs.push(`${cleanName}=${cleanVal}`);
+  };
+
+  const rawEnv = (process.env.INSTAGRAM_COOKIES || "").trim();
+  if (rawEnv) {
+    const decoded = (rawEnv.startsWith("base64:")
+      ? Buffer.from(rawEnv.slice(7), "base64").toString("utf-8")
+      : rawEnv
+    )
+      .replace(/\\n/g, "\n")
+      .replace(/\\t/g, "\t");
+
+    if (decoded.includes("\t")) {
+      for (const line of decoded.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || (trimmed.startsWith("#") && !trimmed.startsWith("#HttpOnly_"))) continue;
+        const parts = trimmed.replace(/^#HttpOnly_/, "").split("\t");
+        if (parts.length >= 7 && /instagram\.com/i.test(parts[0])) {
+          addPair(parts[5], parts[6]);
+        }
+      }
+    } else {
+      for (const pair of decoded.split(";")) {
+        const eqIdx = pair.indexOf("=");
+        if (eqIdx > 0) {
+          addPair(pair.slice(0, eqIdx), pair.slice(eqIdx + 1));
+        }
+      }
+    }
+  }
+
+  if (fs.existsSync(cookiesPath)) {
+    try {
+      const content = fs.readFileSync(cookiesPath, "utf-8");
+      for (const line of content.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || (trimmed.startsWith("#") && !trimmed.startsWith("#HttpOnly_"))) continue;
+        const parts = trimmed.replace(/^#HttpOnly_/, "").split("\t");
+        if (parts.length >= 7 && /instagram\.com/i.test(parts[0])) {
+          addPair(parts[5], parts[6]);
+        }
+      }
+    } catch {}
+  }
+
+  return pairs.join("; ");
+}
+
+function isInstagramHost(targetUrl: string): boolean {
+  try {
+    const host = new URL(targetUrl).hostname.toLowerCase();
+    return host === "instagram.com" || host.endsWith(".instagram.com") || host === "instagr.am" || host.endsWith(".instagr.am");
+  } catch {
+    return false;
+  }
+}
+
 export async function resolveInstagramRedirects(rawUrl: string): Promise<string> {
-  if (!/(?:instagram\.com|instagr\.am)\/share\//i.test(rawUrl)) {
+  if (!/(?:instagram\.com|instagr\.am)\/share\//i.test(rawUrl) && !/ig\.me\//i.test(rawUrl)) {
     return rawUrl;
   }
   if (!isSafePublicUrl(rawUrl)) return rawUrl;
+  const igCookie = isInstagramHost(rawUrl) ? getInstagramCookieHeader() : "";
   try {
     const res = await axios.get(rawUrl, {
       maxRedirects: 5,
@@ -1682,6 +1872,7 @@ export async function resolveInstagramRedirects(rawUrl: string): Promise<string>
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        ...(igCookie ? { Cookie: igCookie } : {}),
       },
       validateStatus: (status: number) => status < 400,
     });
@@ -1695,13 +1886,17 @@ export async function resolveInstagramRedirects(rawUrl: string): Promise<string>
 }
 
 export function normalizeInstagramUrl(rawUrl: string): string {
-  let url = rawUrl.trim();
+  const url = rawUrl.trim();
 
-  // 1. Convertir links de compartir de la app móvil (/share/reel/, /share/r/, /share/p/) a rutas estándar
-  const shareMatch = url.match(/(?:instagram\.com|instagr\.am)\/share\/(reel|r|p)\/([a-zA-Z0-9_-]+)/i);
-  if (shareMatch) {
-    const type = shareMatch[1].toLowerCase() === "p" ? "p" : "reel";
-    return `https://www.instagram.com/${type}/${shareMatch[2]}/`;
+  // 1. Preservar enlaces /share/ sin corromper el token de compartir en un shortcode inexistente
+  if (/(?:instagram\.com|instagr\.am)\/share\//i.test(url)) {
+    try {
+      const parsed = new URL(url);
+      parsed.search = "";
+      return parsed.toString();
+    } catch {
+      return url;
+    }
   }
 
   // 2. Normalizar reels plural
@@ -1790,7 +1985,43 @@ async function fetchSafeBuffer(
   }
 }
 
-function extractInstagramEmbedImage(html: string): { imageUrl: string; caption?: string } | null {
+function extractInstagramEmbedCaption(html: string): string | undefined {
+  const captionMatch = html.match(/<div class=["']Caption["'][^>]*>([\s\S]*?)<div class=["']CaptionComments["']/i);
+  const rawCaption = captionMatch?.[1];
+  if (!rawCaption) return undefined;
+  const cleaned = decodeHtmlEntities(
+    rawCaption
+      .replace(/<a class=["']CaptionUsername["'][^>]*>([^<]*)<\/a>/i, "@$1: ")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<[^>]+>/g, " ")
+  )
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+  return cleaned || undefined;
+}
+
+function extractInstagramEmbedMedia(
+  html: string
+): { type: "video" | "image"; mediaUrl: string; caption?: string } | null {
+  const caption = extractInstagramEmbedCaption(html);
+
+  const videoMatch =
+    html.match(/\\"video_url\\"\s*:\s*\\"([^"\\]+)\\"/) ||
+    html.match(/"video_url"\s*:\s*"([^"]+)"/);
+  if (videoMatch?.[1]) {
+    const decodedVideoUrl = decodeHtmlEntities(
+      videoMatch[1]
+        .replace(/\\\\\//g, "/")
+        .replace(/\\\//g, "/")
+        .replace(/\\u0026/gi, "&")
+    );
+    if (decodedVideoUrl && isSafePublicUrl(decodedVideoUrl)) {
+      return { type: "video", mediaUrl: decodedVideoUrl, caption };
+    }
+  }
+
   const imgTag = html.match(/<img[^>]*class=["'][^"']*EmbeddedMediaImage[^"']*["'][^>]*>/i)?.[0];
   if (!imgTag) return null;
 
@@ -1818,24 +2049,7 @@ function extractInstagramEmbedImage(html: string): { imageUrl: string; caption?:
 
   if (!bestUrl || !isSafePublicUrl(bestUrl)) return null;
 
-  let caption: string | undefined;
-  const captionMatch = html.match(/<div class=["']Caption["'][^>]*>([\s\S]*?)<div class=["']CaptionComments["']/i);
-  const rawCaption = captionMatch?.[1];
-  if (rawCaption) {
-    const cleaned = decodeHtmlEntities(
-      rawCaption
-        .replace(/<a class=["']CaptionUsername["'][^>]*>([^<]*)<\/a>/i, "@$1: ")
-        .replace(/<br\s*\/?>/gi, "\n")
-        .replace(/<[^>]+>/g, " ")
-    )
-      .replace(/[ \t]+\n/g, "\n")
-      .replace(/\n{3,}/g, "\n\n")
-      .replace(/[ \t]{2,}/g, " ")
-      .trim();
-    if (cleaned) caption = cleaned;
-  }
-
-  return { imageUrl: bestUrl, caption };
+  return { type: "image", mediaUrl: bestUrl, caption };
 }
 
 export async function scrapeInstagramOg(url: string): Promise<MediaDownloadResult | null> {
@@ -1845,6 +2059,7 @@ export async function scrapeInstagramOg(url: string): Promise<MediaDownloadResul
   const embedUrl = postMatch
     ? `https://www.instagram.com/${postMatch[1].toLowerCase()}/${postMatch[2]}/embed/captioned/`
     : null;
+  const igCookie = isInstagramHost(url) ? getInstagramCookieHeader() : "";
 
   const redirectGuard = (options: any) => {
     const nextUrl = options?.href || (options?.host ? `${options.protocol || "https:"}//${options.host}${options.path || ""}` : "");
@@ -1856,9 +2071,12 @@ export async function scrapeInstagramOg(url: string): Promise<MediaDownloadResul
   const [ogRes, embedRes] = await Promise.allSettled([
     axios.get(url, {
       headers: {
-        "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+        "User-Agent": igCookie
+          ? DEFAULT_BROWSER_UA
+          : "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
         "Accept-Language": "en-US,en;q=0.9",
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        ...(igCookie ? { Cookie: igCookie } : {}),
       },
       timeout: 15000,
       maxContentLength: 5 * 1024 * 1024,
@@ -1868,8 +2086,9 @@ export async function scrapeInstagramOg(url: string): Promise<MediaDownloadResul
     embedUrl && isSafePublicUrl(embedUrl)
       ? axios.get(embedUrl, {
           headers: {
-            "User-Agent": "WhatsApp/2.23.20.0",
+            "User-Agent": igCookie ? DEFAULT_BROWSER_UA : "WhatsApp/2.23.20.0",
             "Accept-Language": "en-US,en;q=0.9",
+            ...(igCookie ? { Cookie: igCookie } : {}),
           },
           timeout: 15000,
           maxContentLength: 5 * 1024 * 1024,
@@ -1909,17 +2128,28 @@ export async function scrapeInstagramOg(url: string): Promise<MediaDownloadResul
     }
   }
 
-  // 2. Para fotos, usar embed/captioned para obtener la imagen completa sin recorte 1:1 de og:image
+  // 2. Para videos o fotos en embed/captioned (evita recorte 1:1 de og:image)
   if (embedHtml) {
-    const embedMedia = extractInstagramEmbedImage(embedHtml);
+    const embedMedia = extractInstagramEmbedMedia(embedHtml);
     if (embedMedia) {
-      const imgBuffer = await fetchSafeBuffer(embedMedia.imageUrl, 20 * 1024 * 1024, 20000, "image/");
-      if (imgBuffer) {
-        return {
-          buffer: imgBuffer,
-          type: "image",
-          caption: embedMedia.caption || ogCaption || "Acá tenés la imagen de Instagram",
-        };
+      if (embedMedia.type === "video") {
+        const vidBuffer = await fetchSafeBuffer(embedMedia.mediaUrl, MAX_WHATSAPP_BYTES, 30000);
+        if (vidBuffer) {
+          return {
+            buffer: vidBuffer,
+            type: "video",
+            caption: embedMedia.caption || ogCaption || "Acá tenés el video de Instagram",
+          };
+        }
+      } else {
+        const imgBuffer = await fetchSafeBuffer(embedMedia.mediaUrl, 20 * 1024 * 1024, 20000, "image/");
+        if (imgBuffer) {
+          return {
+            buffer: imgBuffer,
+            type: "image",
+            caption: embedMedia.caption || ogCaption || "Acá tenés la imagen de Instagram",
+          };
+        }
       }
     }
   }
@@ -1982,11 +2212,13 @@ export async function downloadInstagram(rawUrl: string): Promise<MediaDownloadRe
   }
 
   // 4. Si todas las opciones fallan
+  const hasIgCookies = Boolean(getInstagramCookieHeader());
   console.warn("[Media Service] Instagram agotó yt-dlp, OpenGraph y Cobalt para:", url.split("?")[0]);
   return {
     type: "video",
-    errorNotice:
-      "⚠️ *No se pudo descargar de Instagram:*\nInstagram bloqueó las descargas anónimas para este enlace o requiere sesión. Podés colocar un archivo `cookies.txt` en la raíz del bot o configurar `INSTAGRAM_COOKIES` en `.env` para desbloquearlo.",
+    errorNotice: hasIgCookies
+      ? "⚠️ *No se pudo descargar de Instagram:*\nLa publicación es privada, fue eliminada o restringió la descarga para la sesión actual."
+      : "⚠️ *No se pudo descargar de Instagram:*\nEsta publicación no tiene vista previa pública (restricción de edad/audiencia o login). Configurá `INSTAGRAM_COOKIES` en Render o `cookies.txt` para desbloquear estos enlaces.",
   };
 }
 
