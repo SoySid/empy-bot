@@ -414,11 +414,18 @@ export async function encodeBoundedAnimatedWebp(
           { fps: 8, quality: 6, compressionLevel: 2, renderSize: 256 },
         ];
 
+  const fallbackPresets: WebpPreset[] = [
+    { fps: 8, quality: 5, compressionLevel: 3, renderSize: 192 },
+    { fps: 6, quality: 4, compressionLevel: 4, renderSize: 160 },
+    { fps: 5, quality: 2, compressionLevel: 4, renderSize: 128 },
+    { fps: 4, quality: 1, compressionLevel: 4, renderSize: 128 },
+  ];
+
   const resolvedPresets: WebpPreset[] = [];
   const seenPreset = new Set<string>();
-  for (const p of basePresets) {
+  for (const p of [...basePresets, ...fallbackPresets]) {
     const clampedFps = Math.min(p.fps, maxFps);
-    const key = `${clampedFps}:${p.quality}:${p.renderSize}`;
+    const key = `${clampedFps}:${p.quality}:${p.renderSize}:${p.compressionLevel}`;
     if (seenPreset.has(key)) continue;
     seenPreset.add(key);
     resolvedPresets.push({ ...p, fps: clampedFps });

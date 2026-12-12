@@ -74,13 +74,22 @@ function readWireFields(buf: Uint8Array): WireField[] {
 function generateTestVideo(
   withAudio: boolean,
   durationSec = 3,
-  options?: { stereo44k?: boolean; highRes?: boolean; size?: string; rate?: number }
+  options?: {
+    stereo44k?: boolean;
+    highRes?: boolean;
+    size?: string;
+    rate?: number;
+    highEntropy?: boolean;
+  }
 ): Buffer {
   const outPath = path.join(os.tmpdir(), `empy_sa_test_${Date.now()}_${withAudio ? "av" : "v"}_${durationSec}.mp4`);
   try {
     const size = options?.size ?? (options?.highRes ? "640x640" : "480x480");
     const rate = options?.rate ?? 24;
-    const videoSource = `testsrc2=size=${size}:rate=${rate}:duration=${durationSec}`;
+    const baseSource = `testsrc2=size=${size}:rate=${rate}:duration=${durationSec}`;
+    const videoSource = options?.highEntropy
+      ? `${baseSource},noise=alls=35:allf=t+u`
+      : baseSource;
 
     const args = withAudio
       ? [
@@ -265,6 +274,20 @@ async function runTests(): Promise<void> {
   console.log(
     `   OK 3s @ 30fps: WebP=${(smoothSticker.webpBuffer.length / 1024).toFixed(1)}KB (${smoothMs}ms @ ${smoothFps.toFixed(1)}fps)`
   );
+
+  console.log("1e. Probando video de alta entropía 10s @ 30fps -> presets de respaldo mantienen WebP <= 500KB...");
+  const noisyVid = generateTestVideo(true, 10, {
+    rate: 30,
+    highRes: true,
+    highEntropy: true,
+  });
+  const noisySticker = await createAnimatedSticker(noisyVid, 10);
+  assert.ok(
+    noisySticker.length <= MAX_STICKER_WEBP_BYTES,
+    `Alta entropía 10s: WebP debe pesar <= 500 KB (fue ${(noisySticker.length / 1024).toFixed(1)} KB)`
+  );
+  await assertFullCanvasWebp(noisySticker, "!s alta entropía 10s");
+  console.log(`   OK alta entropía 10s: WebP=${(noisySticker.length / 1024).toFixed(1)}KB`);
 
   console.log("2. Probando rechazo de video sin audio...");
   const silentVideo = generateTestVideo(false);
