@@ -1,11 +1,16 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { Command, CommandContext } from "./types.js";
 import { downloadContentFromMessage } from "@whiskeysockets/baileys";
-import { createSticker, createAnimatedSticker, animatedStickerToVideo } from "../services/sticker.service.js";
+import { createSticker, createAnimatedStickerFromFile, animatedStickerToVideo } from "../services/sticker.service.js";
 import {
   AUDIO_STICKER_MAX_SOURCE_BYTES,
   AudioStickerError,
   PrivateMediaQueueFullError,
-  runPrivateMediaTask,
+  parseMediaByteLength,
+  runHeavyMediaTask,
+  streamToTempFile,
   unwrapMediaMessage,
 } from "../services/audio-sticker.service.js";
 import { modifyBalance } from "../services/economy.service.js";
@@ -93,13 +98,13 @@ export const sCommand: Command = {
       return;
     }
 
-    const mediaFileLength = Number(
-      videoMsg?.fileLength || imageMsg?.fileLength || targetSticker?.fileLength || 0
+    const mediaFileLength = parseMediaByteLength(
+      videoMsg?.fileLength || imageMsg?.fileLength || targetSticker?.fileLength
     );
     if (mediaFileLength > AUDIO_STICKER_MAX_SOURCE_BYTES) {
       await sock.sendMessage(
         remoteJid,
-        { text: "⚠️ El archivo es demasiado pesado (máximo 20 MB)." },
+        { text: "⚠️ El archivo es demasiado pesado (máximo 50 MB)." },
         { quoted: msg as any }
       );
       return;
@@ -120,7 +125,6 @@ export const sCommand: Command = {
       return;
     }
 
-    const isPrivateChat = !remoteJid.endsWith("@g.us");
     const runTask = async () => {
       if (msg.key) {
         await sock.sendMessage(remoteJid, { react: { text: "⏳", key: msg.key } });
@@ -157,18 +161,26 @@ export const sCommand: Command = {
       // CASO 2: Es un video -> Convertir a sticker animado (recorta hasta los primeros 10s)
       if (videoMsg) {
         const sourceSeconds = Number(videoMsg.seconds || 0);
-        const stream = await (downloadContentFromMessage as any)(videoMsg, "video");
-        const mediaBuffer = await streamToBuffer(stream, AUDIO_STICKER_MAX_SOURCE_BYTES);
-        const stickerBuffer = await createAnimatedSticker(
-          mediaBuffer,
-          sourceSeconds > 0 ? sourceSeconds : undefined
+        const tempInputPath = path.join(
+          path.resolve(process.cwd(), "temp"),
+          `s_dl_${crypto.randomBytes(6).toString("hex")}.mp4`
         );
+        try {
+          const stream = await (downloadContentFromMessage as any)(videoMsg, "video");
+          await streamToTempFile(stream, tempInputPath, AUDIO_STICKER_MAX_SOURCE_BYTES);
+          const stickerBuffer = await createAnimatedStickerFromFile(
+            tempInputPath,
+            sourceSeconds > 0 ? sourceSeconds : undefined
+          );
 
-        await sock.sendMessage(
-          remoteJid,
-          { sticker: stickerBuffer, isAnimated: true },
-          { quoted: msg as any }
-        );
+          await sock.sendMessage(
+            remoteJid,
+            { sticker: stickerBuffer, isAnimated: true },
+            { quoted: msg as any }
+          );
+        } finally {
+          await fs.promises.unlink(tempInputPath).catch(() => {});
+        }
       }
       // CASO 3: Es una imagen -> Convertir a sticker estático
       else if (imageMsg) {
@@ -189,11 +201,7 @@ export const sCommand: Command = {
     };
 
     try {
-      if (isPrivateChat) {
-        await runPrivateMediaTask(runTask);
-      } else {
-        await runTask();
-      }
+      await runHeavyMediaTask(runTask);
     } catch (error) {
       // Reembolso garantizado en caso de falla técnica o cola saturada
       await modifyBalance(senderJid, ECONOMY_CONFIG.COST_STICKER);

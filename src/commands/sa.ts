@@ -1,3 +1,6 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { Command, CommandContext } from "./types.js";
 import { downloadContentFromMessage } from "@whiskeysockets/baileys";
 import {
@@ -5,14 +8,15 @@ import {
   AUDIO_STICKER_MAX_SOURCE_BYTES,
   AudioStickerError,
   PrivateMediaQueueFullError,
-  extractAudioStickerFromVideo,
-  runPrivateMediaTask,
+  extractAudioStickerFromFile,
+  parseMediaByteLength,
+  runHeavyMediaTask,
   sendAudioSticker,
+  streamToTempFile,
   unwrapMediaMessage,
 } from "../services/audio-sticker.service.js";
 import { modifyBalance } from "../services/economy.service.js";
 import { ECONOMY_CONFIG } from "../config/economy.config.js";
-import { streamToBuffer } from "../services/media.service.js";
 
 function isViewOnce(rawMsg: any): boolean {
   if (!rawMsg) return false;
@@ -85,11 +89,11 @@ export const saCommand: Command = {
     }
 
     const sourceSeconds = Number(videoMsg.seconds || 0);
-    const sourceLength = Number(videoMsg.fileLength || 0);
+    const sourceLength = parseMediaByteLength(videoMsg.fileLength);
     if (sourceLength > AUDIO_STICKER_MAX_SOURCE_BYTES) {
       await sock.sendMessage(
         remoteJid,
-        { text: "⚠️ El video es demasiado pesado (máximo 20 MB)." },
+        { text: "⚠️ El video es demasiado pesado (máximo 50 MB)." },
         { quoted: msg as any }
       );
       return;
@@ -109,33 +113,37 @@ export const saCommand: Command = {
       return;
     }
 
-    const isPrivateChat = !remoteJid.endsWith("@g.us");
     const runTask = async () => {
       if (msg.key) {
         await sock.sendMessage(remoteJid, { react: { text: "⏳", key: msg.key } });
       }
 
-      const stream = await downloadContentFromMessage(videoMsg, "video");
-      const videoBuffer = await streamToBuffer(stream, AUDIO_STICKER_MAX_SOURCE_BYTES);
-
-      const prepared = await extractAudioStickerFromVideo(
-        videoBuffer,
-        sourceSeconds > 0 ? sourceSeconds : undefined
+      const tempInputPath = path.join(
+        path.resolve(process.cwd(), "temp"),
+        `sa_dl_${crypto.randomBytes(6).toString("hex")}.mp4`
       );
 
-      await sendAudioSticker(sock, remoteJid, prepared, msg);
+      try {
+        const stream = await downloadContentFromMessage(videoMsg, "video");
+        await streamToTempFile(stream, tempInputPath, AUDIO_STICKER_MAX_SOURCE_BYTES);
 
-      if (msg.key) {
-        await sock.sendMessage(remoteJid, { react: { text: "✅", key: msg.key } });
+        const prepared = await extractAudioStickerFromFile(
+          tempInputPath,
+          sourceSeconds > 0 ? sourceSeconds : undefined
+        );
+
+        await sendAudioSticker(sock, remoteJid, prepared, msg);
+
+        if (msg.key) {
+          await sock.sendMessage(remoteJid, { react: { text: "✅", key: msg.key } });
+        }
+      } finally {
+        await fs.promises.unlink(tempInputPath).catch(() => {});
       }
     };
 
     try {
-      if (isPrivateChat) {
-        await runPrivateMediaTask(runTask);
-      } else {
-        await runTask();
-      }
+      await runHeavyMediaTask(runTask);
     } catch (error) {
       await modifyBalance(senderJid, ECONOMY_CONFIG.COST_STICKER);
 
@@ -153,6 +161,9 @@ export const saCommand: Command = {
       }
 
       if (error instanceof AudioStickerError) {
+        console.warn(
+          `[SA Command] AudioStickerError (${error.code}, dur=${sourceSeconds}s, bytes=${sourceLength}): ${error.message}`
+        );
         const userMessage =
           error.code === "NO_AUDIO_TRACK"
             ? "⚠️ Ese video no tiene pista de audio. Usá `!s` si querés un sticker animado sin sonido. Se te reembolsaron las fichas."

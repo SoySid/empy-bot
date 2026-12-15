@@ -4,7 +4,7 @@ import { promisify } from "util";
 import dns from "dns";
 import fs from "fs";
 import path from "path";
-import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
+import { FFMPEG_PATH } from "../config/ffmpeg.js";
 import { Ytdl, createPoTokenProvider, Quality, Client } from "@distube/ytdl-core";
 
 try {
@@ -117,7 +117,7 @@ const BIN_DIR = path.join(PROJECT_ROOT, "bin");
 const TEMP_DIR = path.join(PROJECT_ROOT, "temp");
 const YT_DLP_NAME = process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp_linux";
 const LOCAL_YT_DLP_PATH = path.join(BIN_DIR, YT_DLP_NAME);
-const FFMPEG_PATH = ffmpegInstaller.path;
+// FFMPEG_PATH importado desde ../config/ffmpeg.js
 const MAX_WHATSAPP_BYTES = 50 * 1024 * 1024;
 const YT_DLP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -1853,40 +1853,84 @@ function isInstagramHost(targetUrl: string): boolean {
   }
 }
 
-export async function resolveInstagramRedirects(rawUrl: string): Promise<string> {
-  if (!/(?:instagram\.com|instagr\.am)\/share\//i.test(rawUrl) && !/ig\.me\//i.test(rawUrl)) {
-    return rawUrl;
-  }
-  if (!isSafePublicUrl(rawUrl)) return rawUrl;
-  const igCookie = isInstagramHost(rawUrl) ? getInstagramCookieHeader() : "";
+const INSTAGRAM_SHORTCODE_RE = /(?:instagram\.com|instagr\.am)\/(?:[a-zA-Z0-9._]+\/)?(?:reel|reels|p|tv)\/([a-zA-Z0-9_-]+)/i;
+
+/**
+ * Si Instagram redirige a `/accounts/login/?next=...`, extrae y valida la URL de destino real
+ * para no perder el shortcode al limpiar los query params.
+ */
+export function unwrapInstagramLoginNext(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
   try {
-    const res = await axios.get(rawUrl, {
-      maxRedirects: 5,
-      timeout: 8000,
-      maxContentLength: 1024 * 1024,
-      beforeRedirect: (options: any) => {
-        if (options?.href && !isSafePublicUrl(options.href)) {
-          throw new Error("Redirección bloqueada por política SSRF.");
-        }
-      },
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-        ...(igCookie ? { Cookie: igCookie } : {}),
-      },
-      validateStatus: (status: number) => status < 400,
-    });
-    if (res.request?.res?.responseUrl && isSafePublicUrl(res.request.res.responseUrl)) {
-      return res.request.res.responseUrl;
+    const parsed = new URL(trimmed);
+    if (!isInstagramHost(trimmed)) return trimmed;
+    if (!/\/accounts\/login/i.test(parsed.pathname)) return trimmed;
+
+    const nextParam = parsed.searchParams.get("next");
+    if (!nextParam) return trimmed;
+
+    const resolvedNext = nextParam.startsWith("http")
+      ? nextParam
+      : new URL(nextParam, "https://www.instagram.com").toString();
+
+    if (isSafePublicUrl(resolvedNext) && isInstagramHost(resolvedNext)) {
+      return resolvedNext;
     }
-  } catch {
-    // Si falla la resolución de la redirección, continuar con la url original
+  } catch {}
+  return trimmed;
+}
+
+export async function resolveInstagramRedirects(rawUrl: string): Promise<string> {
+  const initial = unwrapInstagramLoginNext(rawUrl);
+  if (!/(?:instagram\.com|instagr\.am)\/share\//i.test(initial) && !/ig\.me\//i.test(initial)) {
+    return initial;
   }
-  return rawUrl;
+  if (!isSafePublicUrl(initial)) return initial;
+
+  const igCookie = isInstagramHost(initial) ? getInstagramCookieHeader() : "";
+  let currentUrl = initial;
+
+  for (let hop = 0; hop < 6; hop++) {
+    if (!isSafePublicUrl(currentUrl)) break;
+    try {
+      const res = await axios.get(currentUrl, {
+        maxRedirects: 0,
+        timeout: 8000,
+        maxContentLength: 512 * 1024,
+        validateStatus: (status: number) => status >= 200 && status < 400,
+        headers: {
+          "User-Agent": DEFAULT_BROWSER_UA,
+          "Accept-Language": "en-US,en;q=0.9",
+          ...(igCookie && isInstagramHost(currentUrl) ? { Cookie: igCookie } : {}),
+        },
+      });
+
+      const location = typeof res.headers?.location === "string" ? res.headers.location : "";
+      if (!location || res.status < 300 || res.status >= 400) {
+        break;
+      }
+
+      const nextRaw = new URL(location, currentUrl).toString();
+      if (!isSafePublicUrl(nextRaw)) {
+        break;
+      }
+
+      const unwrapped = unwrapInstagramLoginNext(nextRaw);
+      currentUrl = unwrapped;
+
+      if (INSTAGRAM_SHORTCODE_RE.test(currentUrl)) {
+        return currentUrl;
+      }
+    } catch {
+      break;
+    }
+  }
+
+  return unwrapInstagramLoginNext(currentUrl);
 }
 
 export function normalizeInstagramUrl(rawUrl: string): string {
-  const url = rawUrl.trim();
+  const url = unwrapInstagramLoginNext(rawUrl.trim());
 
   // 1. Preservar enlaces /share/ sin corromper el token de compartir en un shortcode inexistente
   if (/(?:instagram\.com|instagr\.am)\/share\//i.test(url)) {
@@ -2002,54 +2046,215 @@ function extractInstagramEmbedCaption(html: string): string | undefined {
   return cleaned || undefined;
 }
 
-function extractInstagramEmbedMedia(
+function decodeEscapedMediaUrl(raw: string): string {
+  return decodeHtmlEntities(
+    raw
+      .replace(/\\\\\//g, "/")
+      .replace(/\\\//g, "/")
+      .replace(/\\u0026/gi, "&")
+      .replace(/\\u003d/gi, "=")
+  );
+}
+
+export function extractInstagramEmbedMedia(
   html: string
 ): { type: "video" | "image"; mediaUrl: string; caption?: string } | null {
   const caption = extractInstagramEmbedCaption(html);
 
   const videoMatch =
     html.match(/\\"video_url\\"\s*:\s*\\"([^"\\]+)\\"/) ||
-    html.match(/"video_url"\s*:\s*"([^"]+)"/);
+    html.match(/"video_url"\s*:\s*"([^"]+)"/) ||
+    html.match(/\\"video_versions\\"\s*:\s*\[\s*\{[^}]*?\\"url\\"\s*:\s*\\"([^"\\]+)\\"/) ||
+    html.match(/"video_versions"\s*:\s*\[\s*\{[^}]*?"url"\s*:\s*"([^"]+)"/);
   if (videoMatch?.[1]) {
-    const decodedVideoUrl = decodeHtmlEntities(
-      videoMatch[1]
-        .replace(/\\\\\//g, "/")
-        .replace(/\\\//g, "/")
-        .replace(/\\u0026/gi, "&")
-    );
+    const decodedVideoUrl = decodeEscapedMediaUrl(videoMatch[1]);
     if (decodedVideoUrl && isSafePublicUrl(decodedVideoUrl)) {
       return { type: "video", mediaUrl: decodedVideoUrl, caption };
     }
   }
 
   const imgTag = html.match(/<img[^>]*class=["'][^"']*EmbeddedMediaImage[^"']*["'][^>]*>/i)?.[0];
-  if (!imgTag) return null;
+  if (imgTag) {
+    let bestUrl = "";
+    let bestWidth = 0;
 
-  let bestUrl = "";
-  let bestWidth = 0;
-
-  const srcsetRaw = imgTag.match(/\ssrcset=["']([^"']+)["']/i)?.[1];
-  if (srcsetRaw) {
-    const decodedSrcset = decodeHtmlEntities(srcsetRaw);
-    for (const match of decodedSrcset.matchAll(/(https?:\/\/[^\s,"']+)\s+(\d+)w/gi)) {
-      const width = Number(match[2]) || 0;
-      if (width > bestWidth) {
-        bestWidth = width;
-        bestUrl = match[1];
+    const srcsetRaw = imgTag.match(/\ssrcset=["']([^"']+)["']/i)?.[1];
+    if (srcsetRaw) {
+      const decodedSrcset = decodeHtmlEntities(srcsetRaw);
+      for (const match of decodedSrcset.matchAll(/(https?:\/\/[^\s,"']+)\s+(\d+)w/gi)) {
+        const width = Number(match[2]) || 0;
+        if (width > bestWidth) {
+          bestWidth = width;
+          bestUrl = match[1];
+        }
       }
     }
-  }
 
-  if (!bestUrl) {
-    const srcRaw = imgTag.match(/\ssrc=["']([^"']+)["']/i)?.[1];
-    if (srcRaw) {
-      bestUrl = decodeHtmlEntities(srcRaw);
+    if (!bestUrl) {
+      const srcRaw = imgTag.match(/\ssrc=["']([^"']+)["']/i)?.[1];
+      if (srcRaw) {
+        bestUrl = decodeHtmlEntities(srcRaw);
+      }
+    }
+
+    if (bestUrl && isSafePublicUrl(bestUrl)) {
+      return { type: "image", mediaUrl: bestUrl, caption };
     }
   }
 
-  if (!bestUrl || !isSafePublicUrl(bestUrl)) return null;
+  const displayMatch =
+    html.match(/\\"display_url\\"\s*:\s*\\"([^"\\]+)\\"/) ||
+    html.match(/"display_url"\s*:\s*"([^"]+)"/);
+  if (displayMatch?.[1]) {
+    const decodedImgUrl = decodeEscapedMediaUrl(displayMatch[1]);
+    if (decodedImgUrl && isSafePublicUrl(decodedImgUrl)) {
+      return { type: "image", mediaUrl: decodedImgUrl, caption };
+    }
+  }
 
-  return { type: "image", mediaUrl: bestUrl, caption };
+  return null;
+}
+
+function extractMetaTag(html: string, prop: string): string | null {
+  const escaped = prop.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match =
+    html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']+)["']`, "i")) ||
+    html.match(new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${escaped}["']`, "i"));
+  return match?.[1] ? decodeHtmlEntities(match[1]).trim() : null;
+}
+
+async function fetchInstagramGraphQl(shortcode: string): Promise<MediaDownloadResult | null> {
+  if (!shortcode || !/^[a-zA-Z0-9_-]+$/.test(shortcode)) return null;
+  const igCookie = getInstagramCookieHeader();
+
+  try {
+    const body = new URLSearchParams({
+      variables: JSON.stringify({ shortcode }),
+      doc_id: "24368985919464652",
+    }).toString();
+
+    const res = await axios.post("https://www.instagram.com/graphql/query", body, {
+      timeout: 8000,
+      maxContentLength: 2 * 1024 * 1024,
+      headers: {
+        "User-Agent": DEFAULT_BROWSER_UA,
+        "X-IG-App-ID": "936619743392459",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept-Language": "en-US,en;q=0.9",
+        Origin: "https://www.instagram.com",
+        Referer: `https://www.instagram.com/p/${shortcode}/`,
+        ...(igCookie ? { Cookie: igCookie } : {}),
+      },
+    });
+
+    const node = res.data?.data?.xdt_shortcode_media;
+    if (!node || typeof node !== "object") return null;
+
+    const captionText: string | undefined =
+      node?.edge_media_to_caption?.edges?.[0]?.node?.text?.trim() || undefined;
+
+    const videoUrl: string | undefined =
+      node.video_url ||
+      (Array.isArray(node.video_versions) ? node.video_versions[0]?.url : undefined);
+    if (videoUrl && isSafePublicUrl(videoUrl)) {
+      const buf = await fetchSafeBuffer(videoUrl, MAX_WHATSAPP_BYTES, 30000, "video/");
+      if (buf) {
+        return {
+          buffer: buf,
+          type: "video",
+          caption: captionText || "Acá tenés el video de Instagram",
+        };
+      }
+    }
+
+    const imgUrl: string | undefined =
+      node.display_url ||
+      node?.edge_sidecar_to_children?.edges?.[0]?.node?.display_url;
+    if (imgUrl && isSafePublicUrl(imgUrl)) {
+      const buf = await fetchSafeBuffer(imgUrl, 20 * 1024 * 1024, 20000, "image/");
+      if (buf) {
+        return {
+          buffer: buf,
+          type: "image",
+          caption: captionText || "Acá tenés la imagen de Instagram",
+        };
+      }
+    }
+  } catch {}
+  return null;
+}
+
+async function fetchInstagramViaEmbedProxies(normalizedUrl: string): Promise<MediaDownloadResult | null> {
+  const match = normalizedUrl.match(/(?:instagram\.com|instagr\.am)\/(reel|p|tv)\/([a-zA-Z0-9_-]+)/i);
+  if (!match) return null;
+
+  const mediaKind = match[1].toLowerCase();
+  const shortcode = match[2];
+  const proxyCandidates = [
+    `https://www.vxinstagram.com/${mediaKind}/${shortcode}/`,
+    `https://www.kkinstagram.com/${mediaKind}/${shortcode}/`,
+  ];
+
+  const redirectGuard = (options: any) => {
+    const nextUrl =
+      options?.href ||
+      (options?.host ? `${options.protocol || "https:"}//${options.host}${options.path || ""}` : "");
+    if (nextUrl && !isSafePublicUrl(nextUrl)) {
+      throw new Error("Redirección bloqueada por política SSRF.");
+    }
+  };
+
+  for (const proxyUrl of proxyCandidates) {
+    if (!isSafePublicUrl(proxyUrl)) continue;
+    try {
+      const res = await axios.get(proxyUrl, {
+        timeout: 8000,
+        maxContentLength: 2 * 1024 * 1024,
+        maxRedirects: 4,
+        beforeRedirect: redirectGuard,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+          Accept: "text/html,application/xhtml+xml",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+      });
+
+      const html = typeof res.data === "string" ? res.data : "";
+      if (!html) continue;
+
+      const caption = extractMetaTag(html, "og:description") || undefined;
+      const videoUrl =
+        extractMetaTag(html, "og:video:secure_url") ||
+        extractMetaTag(html, "og:video:url") ||
+        extractMetaTag(html, "og:video") ||
+        extractMetaTag(html, "twitter:player:stream");
+
+      if (videoUrl && isSafePublicUrl(videoUrl)) {
+        const videoBuffer = await fetchSafeBuffer(videoUrl, MAX_WHATSAPP_BYTES, 30000, "video/");
+        if (videoBuffer) {
+          return {
+            buffer: videoBuffer,
+            type: "video",
+            caption: caption || "Acá tenés el video de Instagram",
+          };
+        }
+      }
+
+      const imageUrl = extractMetaTag(html, "og:image");
+      if (imageUrl && isSafePublicUrl(imageUrl)) {
+        const imgBuffer = await fetchSafeBuffer(imageUrl, 20 * 1024 * 1024, 20000, "image/");
+        if (imgBuffer) {
+          return {
+            buffer: imgBuffer,
+            type: "image",
+            caption: caption || "Acá tenés la imagen de Instagram",
+          };
+        }
+      }
+    } catch {}
+  }
+
+  return null;
 }
 
 export async function scrapeInstagramOg(url: string): Promise<MediaDownloadResult | null> {
@@ -2086,7 +2291,7 @@ export async function scrapeInstagramOg(url: string): Promise<MediaDownloadResul
     embedUrl && isSafePublicUrl(embedUrl)
       ? axios.get(embedUrl, {
           headers: {
-            "User-Agent": igCookie ? DEFAULT_BROWSER_UA : "WhatsApp/2.23.20.0",
+            "User-Agent": DEFAULT_BROWSER_UA,
             "Accept-Language": "en-US,en;q=0.9",
             ...(igCookie ? { Cookie: igCookie } : {}),
           },
@@ -2193,27 +2398,44 @@ export async function downloadInstagram(rawUrl: string): Promise<MediaDownloadRe
   const url = normalizeInstagramUrl(resolvedUrl);
   if (!/(?:instagram\.com|instagr\.am)/i.test(url)) return null;
 
+  const shortcodeMatch = url.match(/(?:instagram\.com|instagr\.am)\/(?:reel|p|tv)\/([a-zA-Z0-9_-]+)/i);
+  const shortcode = shortcodeMatch?.[1];
+
   // 1. Intentar con yt-dlp usando la URL normalizada
   const dlResult = await downloadWithYtDlp(url, "Acá tenés el contenido de Instagram");
   if (dlResult && (dlResult.buffer || dlResult.url)) {
     return dlResult;
   }
 
-  // 2. Si yt-dlp falló (ej: post de foto/carrusel o bloqueo de video), intentar scraper de OpenGraph
+  // 2. Si yt-dlp falló, intentar GraphQL web de Instagram (útil cuando WhatsApp no genera preview)
+  if (shortcode) {
+    const gqlResult = await fetchInstagramGraphQl(shortcode);
+    if (gqlResult && (gqlResult.buffer || gqlResult.url)) {
+      return gqlResult;
+    }
+  }
+
+  // 3. Scraper de OpenGraph + embed/captioned + /media/?size=l
   const ogResult = await scrapeInstagramOg(url);
   if (ogResult && (ogResult.buffer || ogResult.url)) {
     return ogResult;
   }
 
-  // 3. Fallback con Cobalt si está configurado
+  // 4. Proxies OpenGraph de respaldo (vxinstagram / kkinstagram) cuando Render no tiene preview ni cookies
+  const proxyResult = await fetchInstagramViaEmbedProxies(url);
+  if (proxyResult && (proxyResult.buffer || proxyResult.url)) {
+    return proxyResult;
+  }
+
+  // 5. Fallback con Cobalt si está configurado
   const cobaltResult = await downloadWithCobalt(url);
   if (cobaltResult) {
     return cobaltResult;
   }
 
-  // 4. Si todas las opciones fallan
+  // 6. Si todas las opciones fallan
   const hasIgCookies = Boolean(getInstagramCookieHeader());
-  console.warn("[Media Service] Instagram agotó yt-dlp, OpenGraph y Cobalt para:", url.split("?")[0]);
+  console.warn("[Media Service] Instagram agotó yt-dlp, GraphQL, OpenGraph, proxies y Cobalt para:", url.split("?")[0]);
   return {
     type: "video",
     errorNotice: hasIgCookies

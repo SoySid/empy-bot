@@ -9,6 +9,25 @@ import {
 import axios from "axios";
 
 const URL_REGEX = /(https?:\/\/[^\s]+)/gi;
+const BARE_MEDIA_DOMAIN_REGEX =
+  /\b((?:www\.|m\.)?(?:instagram\.com|instagr\.am|tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com|youtu\.be|youtube\.com|music\.youtube\.com|x\.com|twitter\.com|facebook\.com|fb\.watch)\/[^\s]+)/i;
+
+function cleanExtractedUrl(raw: string): string {
+  return raw.trim().replace(/[>\]\)\.\,\;\"\'\?\¿\!\¡]+$/, "");
+}
+
+function matchUrlInText(text: string): string | null {
+  if (!text) return null;
+  const directMatch = text.match(URL_REGEX);
+  if (directMatch && directMatch[0]) {
+    return cleanExtractedUrl(directMatch[0]);
+  }
+  const bareMatch = text.match(BARE_MEDIA_DOMAIN_REGEX);
+  if (bareMatch && bareMatch[1]) {
+    return `https://${cleanExtractedUrl(bareMatch[1])}`;
+  }
+  return null;
+}
 
 function unwrapQuotedLayers(raw: any, depth = 0): any {
   if (!raw || typeof raw !== "object" || depth > 5) return raw;
@@ -19,19 +38,20 @@ function unwrapQuotedLayers(raw: any, depth = 0): any {
     raw.viewOnceMessageV2Extension?.message ||
     raw.documentWithCaptionMessage?.message ||
     raw.editedMessage?.message ||
-    raw.associatedChildMessage?.message;
+    raw.associatedChildMessage?.message ||
+    raw.groupStatusMentionMessage?.message ||
+    raw.futureProofMessage?.message;
   if (inner && inner !== raw) {
     return unwrapQuotedLayers(inner, depth + 1);
   }
   return raw;
 }
 
-function extractTargetUrl(ctx: CommandContext): string | null {
+export function extractTargetUrl(ctx: Pick<CommandContext, "cleanText" | "body" | "quotedMsg">): string | null {
   // 1. Si el usuario pasó un link en los argumentos o texto directo:
-  const directText = `${ctx.cleanText || ""} ${ctx.body || ""}`;
-  const directMatch = directText.match(URL_REGEX);
-  if (directMatch && directMatch[0]) {
-    return directMatch[0].replace(/[>\]\)\.\,\;\"\'\?\¿\!\¡]+$/, "");
+  const directUrl = matchUrlInText(`${ctx.cleanText || ""} ${ctx.body || ""}`);
+  if (directUrl) {
+    return directUrl;
   }
 
   // 2. Si el usuario está respondiendo/citando a un mensaje con link:
@@ -44,6 +64,8 @@ function extractTargetUrl(ctx: CommandContext): string | null {
       extText?.text,
       extText?.matchedText,
       extText?.canonicalUrl,
+      extText?.description,
+      extText?.title,
       unwrapQuoted?.conversation,
       unwrapQuoted?.imageMessage?.caption,
       unwrapQuoted?.videoMessage?.caption,
@@ -52,10 +74,8 @@ function extractTargetUrl(ctx: CommandContext): string | null {
 
     for (const text of candidates) {
       if (typeof text === "string" && text) {
-        const match = text.match(URL_REGEX);
-        if (match && match[0]) {
-          return match[0].replace(/[>\]\)\.\,\;\"\'\?\¿\!\¡]+$/, "");
-        }
+        const found = matchUrlInText(text);
+        if (found) return found;
       }
     }
   }

@@ -1,7 +1,7 @@
 import { MsEdgeTTS, OUTPUT_FORMAT } from "edge-tts-node";
 import axios from "axios";
 import ffmpeg from "fluent-ffmpeg";
-import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
+import { FFMPEG_PATH } from "../config/ffmpeg.js";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -10,7 +10,7 @@ import { getCustomVoicesMap } from "./voice.service.js";
 
 dotenv.config();
 
-ffmpeg.setFfmpegPath(ffmpegInstaller.path);
+ffmpeg.setFfmpegPath(FFMPEG_PATH);
 
 // Mapa de voces de Fish Audio (escaneo dinámico de process.env)
 export function getFishVoiceMap(): Record<string, string> {

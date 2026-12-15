@@ -1,6 +1,6 @@
 import sharp from "sharp";
 import ffmpeg from "fluent-ffmpeg";
-import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
+import { FFMPEG_PATH } from "../config/ffmpeg.js";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -13,7 +13,7 @@ import {
   probeDurationSeconds,
 } from "./audio-sticker.service.js";
 
-ffmpeg.setFfmpegPath(ffmpegInstaller.path);
+ffmpeg.setFfmpegPath(FFMPEG_PATH);
 
 // Optimización estricta de memoria para Render Free Tier (Límite 512 MB de RAM)
 sharp.cache(false);
@@ -468,19 +468,17 @@ export async function createSticker(imageBuffer: Buffer): Promise<Buffer> {
     .toBuffer();
 }
 
-export async function createAnimatedSticker(
-  videoBuffer: Buffer,
+export async function createAnimatedStickerFromFile(
+  inputPath: string,
   hintSeconds?: number
 ): Promise<Buffer> {
   const tempDir = path.resolve(process.cwd(), "temp");
   await fs.promises.mkdir(tempDir, { recursive: true });
 
   const tempId = crypto.randomBytes(6).toString("hex");
-  const inputPath = path.join(tempDir, `s_${tempId}_in.mp4`);
   const outputPath = path.join(tempDir, `s_${tempId}_out.webp`);
 
   try {
-    await fs.promises.writeFile(inputPath, videoBuffer);
     const probedSource = await probeDurationSeconds(inputPath);
     const rawDuration = probedSource ?? hintSeconds ?? STICKER_EFFECTIVE_MAX_SEC;
     const targetDuration = Math.max(0.5, Math.min(STICKER_EFFECTIVE_MAX_SEC, rawDuration));
@@ -491,11 +489,25 @@ export async function createAnimatedSticker(
       emojis: ["✨"],
     });
   } finally {
-    for (const file of [inputPath, outputPath]) {
-      try {
-        if (fs.existsSync(file)) await fs.promises.unlink(file);
-      } catch {}
-    }
+    await fs.promises.unlink(outputPath).catch(() => {});
+  }
+}
+
+export async function createAnimatedSticker(
+  videoBuffer: Buffer,
+  hintSeconds?: number
+): Promise<Buffer> {
+  const tempDir = path.resolve(process.cwd(), "temp");
+  await fs.promises.mkdir(tempDir, { recursive: true });
+
+  const tempId = crypto.randomBytes(6).toString("hex");
+  const inputPath = path.join(tempDir, `s_${tempId}_in.mp4`);
+
+  try {
+    await fs.promises.writeFile(inputPath, videoBuffer);
+    return await createAnimatedStickerFromFile(inputPath, hintSeconds);
+  } finally {
+    await fs.promises.unlink(inputPath).catch(() => {});
   }
 }
 

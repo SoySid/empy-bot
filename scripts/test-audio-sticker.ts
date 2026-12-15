@@ -4,17 +4,19 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import { proto } from "@whiskeysockets/baileys";
 import sharp from "sharp";
+import { FFMPEG_PATH } from "../src/config/ffmpeg.js";
 import {
   AUDIO_STICKER_MIME,
   AudioStickerError,
   MAX_STICKER_WEBP_BYTES,
   STICKER_MAX_DURATION_SEC,
   attachAudioToStickerMessage,
+  extractAudioStickerFromFile,
   extractAudioStickerFromVideo,
   installAudioStickerEncoderPatch,
+  parseMediaByteLength,
   probeDurationSeconds,
 } from "../src/services/audio-sticker.service.js";
 import { createAnimatedSticker } from "../src/services/sticker.service.js";
@@ -133,7 +135,7 @@ function generateTestVideo(
           "-an",
           outPath,
         ];
-    execFileSync(ffmpegInstaller.path, args, { windowsHide: true });
+    execFileSync(FFMPEG_PATH, args, { windowsHide: true });
     return fs.readFileSync(outPath);
   } finally {
     if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
@@ -197,8 +199,8 @@ async function runTests(): Promise<void> {
     `Duración visual del WebP (${totalWebpMs}ms) debe quedar recortada cerca del máximo (~9.8s, <= 10s)`
   );
   assert.ok(
-    effectiveFps >= 9.5,
-    `El WebP debe mantener fluidez sin lag (>= 10 fps, fue ${effectiveFps.toFixed(1)} fps)`
+    effectiveFps >= 14,
+    `El WebP debe mantener alta fluidez (>= 14 fps, fue ${effectiveFps.toFixed(1)} fps)`
   );
 
   assert.equal(prepared.audioBuffer.toString("ascii", 0, 4), "OggS");
@@ -288,6 +290,57 @@ async function runTests(): Promise<void> {
   );
   await assertFullCanvasWebp(noisySticker, "!s alta entropía 10s");
   console.log(`   OK alta entropía 10s: WebP=${(noisySticker.length / 1024).toFixed(1)}KB`);
+
+  console.log("1f. Probando video largo (35s 1080p) vía extractAudioStickerFromFile -> pre-recorte proxy + <= 500KB + OGG <= 60KB...");
+  const longHdPath = path.join(os.tmpdir(), `empy_sa_longhd_${Date.now()}.mp4`);
+  try {
+    execFileSync(
+      FFMPEG_PATH,
+      [
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=1280x720:rate=30:duration=35",
+        "-f",
+        "lavfi",
+        "-i",
+        "anoisesrc=color=pink:sample_rate=48000:duration=35",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        longHdPath,
+      ],
+      { windowsHide: true }
+    );
+    const tLong = Date.now();
+    const longRes = await extractAudioStickerFromFile(longHdPath, 35);
+    const longMs = Date.now() - tLong;
+    assert.ok(longRes.webpBuffer.length <= MAX_STICKER_WEBP_BYTES, "35s HD: WebP <= 500KB");
+    assert.ok(longRes.audioBuffer.length <= 60 * 1024, "35s HD: OGG <= 60KB");
+    assert.ok(longRes.seconds <= STICKER_MAX_DURATION_SEC, "35s HD: duración <= 10s");
+    console.log(
+      `   OK 35s HD en ${longMs}ms: WebP=${(longRes.webpBuffer.length / 1024).toFixed(1)}KB, OGG=${(longRes.audioBuffer.length / 1024).toFixed(1)}KB`
+    );
+  } finally {
+    if (fs.existsSync(longHdPath)) fs.unlinkSync(longHdPath);
+  }
+
+  console.log("1g. Probando parseMediaByteLength (number, string, bigint, Long)...");
+  assert.equal(parseMediaByteLength(12345), 12345);
+  assert.equal(parseMediaByteLength("987654"), 987654);
+  assert.equal(parseMediaByteLength(555n), 555);
+  assert.equal(parseMediaByteLength({ toNumber: () => 25000000 }), 25000000);
+  assert.equal(parseMediaByteLength(undefined), 0);
+  console.log("   OK parseMediaByteLength verificado.");
 
   console.log("2. Probando rechazo de video sin audio...");
   const silentVideo = generateTestVideo(false);

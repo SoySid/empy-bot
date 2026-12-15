@@ -3,20 +3,20 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import {
   WASocket,
   generateMessageIDV2,
   prepareWAMessageMedia,
   proto,
 } from "@whiskeysockets/baileys";
+import { FFMPEG_PATH } from "../config/ffmpeg.js";
 
 const execFileAsync = promisify(execFile);
 
 export const STICKER_MAX_DURATION_SEC = 10;
 export const STICKER_EFFECTIVE_MAX_SEC = 9.8;
 export const AUDIO_STICKER_MAX_DURATION_SEC = STICKER_MAX_DURATION_SEC;
-export const AUDIO_STICKER_MAX_SOURCE_BYTES = 20 * 1024 * 1024;
+export const AUDIO_STICKER_MAX_SOURCE_BYTES = 50 * 1024 * 1024;
 export const AUDIO_STICKER_MIME = "audio/ogg; codecs=opus";
 
 export const MAX_STICKER_WEBP_BYTES = 500 * 1024;
@@ -24,41 +24,100 @@ const MAX_AUDIO_BYTES = 60 * 1024;
 const MIN_AUDIO_DURATION_SEC = 0.25;
 const TEMP_DIR = path.resolve(process.cwd(), "temp");
 const DEFAULT_EMOJI = "🔊";
+const PROXY_TRIGGER_DURATION_SEC = 11;
+const PROXY_TRIGGER_BYTES = 4 * 1024 * 1024;
+const WEBP_TOTAL_BUDGET_MS = 45_000;
 
-const MAX_PRIVATE_CONCURRENT_JOBS = 1;
-const MAX_PRIVATE_QUEUED_JOBS = 6;
-let activePrivateJobs = 0;
-const privateJobWaiters: Array<() => void> = [];
+const MAX_HEAVY_CONCURRENT_JOBS = 1;
+const MAX_HEAVY_QUEUED_JOBS = 6;
+let activeHeavyJobs = 0;
+const heavyJobWaiters: Array<() => void> = [];
 
 export class PrivateMediaQueueFullError extends Error {
   constructor() {
-    super("Hay varios pedidos en cola en privado. Probá de nuevo en unos segundos.");
+    super("Hay varios pedidos multimedia en cola. Probá de nuevo en unos segundos.");
     this.name = "PrivateMediaQueueFullError";
   }
 }
 
 /**
- * Serializa tareas multimedia en chats privados (máx. 1 a la vez, fila acotada)
- * para evitar picos de CPU/RAM en Render que afecten al grupo principal.
+ * Serializa tareas FFmpeg pesadas (máx. 1 a la vez, fila acotada)
+ * para evitar picos de CPU/RAM en Render Free Tier (512 MB).
  */
-export async function runPrivateMediaTask<T>(task: () => Promise<T>): Promise<T> {
-  if (activePrivateJobs >= MAX_PRIVATE_CONCURRENT_JOBS) {
-    if (privateJobWaiters.length >= MAX_PRIVATE_QUEUED_JOBS) {
+export async function runHeavyMediaTask<T>(task: () => Promise<T>): Promise<T> {
+  if (activeHeavyJobs >= MAX_HEAVY_CONCURRENT_JOBS) {
+    if (heavyJobWaiters.length >= MAX_HEAVY_QUEUED_JOBS) {
       throw new PrivateMediaQueueFullError();
     }
     await new Promise<void>((resolve) => {
-      privateJobWaiters.push(resolve);
+      heavyJobWaiters.push(resolve);
     });
   }
 
-  activePrivateJobs++;
+  activeHeavyJobs++;
   try {
     return await task();
   } finally {
-    activePrivateJobs--;
-    const next = privateJobWaiters.shift();
+    activeHeavyJobs--;
+    const next = heavyJobWaiters.shift();
     if (next) next();
   }
+}
+
+export const runPrivateMediaTask = runHeavyMediaTask;
+
+/**
+ * Convierte el campo `fileLength` de Baileys (number, string, bigint o protobuf Long) a bytes numéricos seguros.
+ */
+export function parseMediaByteLength(raw: unknown): number {
+  if (typeof raw === "number") return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  if (typeof raw === "bigint") return raw > 0n ? Number(raw) : 0;
+  if (typeof raw === "string") {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+  if (raw && typeof raw === "object" && typeof (raw as { toNumber?: () => number }).toNumber === "function") {
+    const parsed = (raw as { toNumber: () => number }).toNumber();
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+  return 0;
+}
+
+/**
+ * Escribe un stream multimedia directamente a disco con límite estricto de bytes,
+ * evitando duplicar archivos grandes en RAM.
+ */
+export async function streamToTempFile(
+  stream: AsyncIterable<Uint8Array | Buffer>,
+  destPath: string,
+  maxBytes = AUDIO_STICKER_MAX_SOURCE_BYTES
+): Promise<number> {
+  await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+  const fh = await fs.promises.open(destPath, "w");
+  let totalBytes = 0;
+
+  try {
+    for await (const chunk of stream) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        throw new AudioStickerError(
+          "VIDEO_TOO_LARGE",
+          `El video supera el límite de ${Math.round(maxBytes / (1024 * 1024))} MB.`
+        );
+      }
+      if (buf.length > 0) {
+        await fh.write(buf);
+      }
+    }
+  } catch (err) {
+    await fh.close().catch(() => {});
+    await fs.promises.unlink(destPath).catch(() => {});
+    throw err;
+  }
+
+  await fh.close();
+  return totalBytes;
 }
 
 /**
@@ -258,17 +317,17 @@ export function injectWebpExif(
   return Buffer.concat([riffHeader, body]);
 }
 
-async function runFfmpeg(args: string[]): Promise<{ stdout: string; stderr: string }> {
-  return execFileAsync(ffmpegInstaller.path, ["-y", "-hide_banner", ...args], {
+async function runFfmpeg(args: string[], timeoutMs = 35_000): Promise<{ stdout: string; stderr: string }> {
+  return execFileAsync(FFMPEG_PATH, ["-y", "-hide_banner", ...args], {
     windowsHide: true,
-    timeout: 60_000,
+    timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
   });
 }
 
 async function probeVideoMeta(filePath: string): Promise<{ durationSec: number | null; fps: number | null }> {
   try {
-    await execFileAsync(ffmpegInstaller.path, ["-hide_banner", "-i", filePath], {
+    await execFileAsync(FFMPEG_PATH, ["-hide_banner", "-i", filePath], {
       windowsHide: true,
       timeout: 15_000,
     });
@@ -329,7 +388,8 @@ async function encodeAnimatedWebp(
   inputPath: string,
   outputPath: string,
   durationSec: number,
-  preset: WebpPreset
+  preset: WebpPreset,
+  encoder: "libwebp_anim" | "libwebp"
 ): Promise<Buffer> {
   const { fps, quality, compressionLevel, renderSize } = preset;
   // Si el bitrate exige bajar detalle, re-escalamos a 512x512 completo en vez de rellenar con bordes transparentes.
@@ -338,87 +398,171 @@ async function encodeAnimatedWebp(
       ? `fps=${fps},scale=512:512:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=512:512,format=yuv420p,setsar=1`
       : `fps=${fps},scale=${renderSize}:${renderSize}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${renderSize}:${renderSize},scale=512:512:flags=bilinear,format=yuv420p,setsar=1`;
 
-  await runFfmpeg([
-    "-loglevel",
-    "error",
-    "-threads",
-    "2",
-    "-fflags",
-    "+genpts",
-    "-i",
-    inputPath,
-    "-t",
-    durationSec.toFixed(3),
-    "-vf",
-    vf,
-    "-loop",
-    "0",
-    "-an",
-    "-sn",
-    "-dn",
-    "-map_metadata",
-    "-1",
-    "-vcodec",
-    "libwebp",
-    "-compression_level",
-    String(compressionLevel),
-    "-q:v",
-    String(quality),
-    outputPath,
-  ]);
+  await runFfmpeg(
+    [
+      "-loglevel",
+      "error",
+      "-threads",
+      "2",
+      "-fflags",
+      "+genpts",
+      "-i",
+      inputPath,
+      "-t",
+      durationSec.toFixed(3),
+      "-vf",
+      vf,
+      "-loop",
+      "0",
+      "-an",
+      "-sn",
+      "-dn",
+      "-map_metadata",
+      "-1",
+      "-vcodec",
+      encoder,
+      "-lossless",
+      "0",
+      "-preset",
+      "default",
+      "-compression_level",
+      String(compressionLevel),
+      "-q:v",
+      String(quality),
+      outputPath,
+    ],
+    35_000
+  );
   return fs.promises.readFile(outputPath);
 }
 
 /**
+ * Para videos largos o pesados, genera un clip proxy 512x512 de máx. 10s en una sola pasada
+ * para evitar re-decodificar el archivo completo en cada intento de compresión WebP.
+ */
+async function prepareStickerProxyVideo(
+  inputPath: string,
+  proxyPath: string,
+  durationSec: number,
+  sourceDurationSec: number | null,
+  sourceBytes: number
+): Promise<string> {
+  const needsProxy =
+    (sourceDurationSec !== null && sourceDurationSec > PROXY_TRIGGER_DURATION_SEC) ||
+    sourceBytes > PROXY_TRIGGER_BYTES;
+  if (!needsProxy) {
+    return inputPath;
+  }
+
+  try {
+    const clipSec = Math.min(STICKER_MAX_DURATION_SEC, durationSec + 0.15);
+    await runFfmpeg(
+      [
+        "-loglevel",
+        "error",
+        "-threads",
+        "2",
+        "-fflags",
+        "+genpts",
+        "-i",
+        inputPath,
+        "-t",
+        clipSec.toFixed(3),
+        "-vf",
+        "fps=30,scale=512:512:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=512:512,setsar=1",
+        "-an",
+        "-sn",
+        "-dn",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        proxyPath,
+      ],
+      40_000
+    );
+    const stat = await fs.promises.stat(proxyPath).catch(() => null);
+    if (stat && stat.size > 0) {
+      return proxyPath;
+    }
+  } catch (err: any) {
+    console.warn("[AudioSticker] No se pudo generar proxy pre-recortado, usando fuente directa:", err?.message || err);
+  }
+  return inputPath;
+}
+
+/**
  * Codifica un WebP animado 512x512 con chunk EXIF garantizando peso <= 500 KB,
- * priorizando la mayor fluidez posible (hasta 30 fps) según duración y FPS origen.
+ * priorizando la mayor fluidez posible (18-30 fps con libwebp_anim) según duración y FPS origen.
  */
 export async function encodeBoundedAnimatedWebp(
   inputPath: string,
   outputPath: string,
   durationSec: number,
-  exifMeta?: StickerExifMeta
+  exifMeta?: StickerExifMeta,
+  sourceMeta?: { durationSec?: number | null; fps?: number | null; fileSizeBytes?: number }
 ): Promise<Buffer> {
   const safeDuration = Math.max(0.5, Math.min(STICKER_EFFECTIVE_MAX_SEC, durationSec));
-  const { fps: sourceFps } = await probeVideoMeta(inputPath);
+  const probed = sourceMeta?.fps !== undefined && sourceMeta?.durationSec !== undefined
+    ? { durationSec: sourceMeta.durationSec, fps: sourceMeta.fps }
+    : await probeVideoMeta(inputPath);
+  const sourceFps = probed.fps;
   const maxFps =
     sourceFps && Number.isFinite(sourceFps)
       ? Math.min(30, Math.max(12, Math.round(sourceFps)))
       : 30;
 
+  const sourceBytes =
+    sourceMeta?.fileSizeBytes ??
+    (await fs.promises.stat(inputPath).then((s) => s.size).catch(() => 0));
+  const proxyPath = `${outputPath}.proxy.mp4`;
+  const effectiveInput = await prepareStickerProxyVideo(
+    inputPath,
+    proxyPath,
+    safeDuration,
+    probed.durationSec,
+    sourceBytes
+  );
+
+  const encoder = "libwebp" as const;
+
   const basePresets: WebpPreset[] =
     safeDuration <= 4
       ? [
-          { fps: 30, quality: 32, compressionLevel: 1, renderSize: 512 },
-          { fps: 30, quality: 20, compressionLevel: 1, renderSize: 384 },
-          { fps: 24, quality: 20, compressionLevel: 1, renderSize: 384 },
-          { fps: 24, quality: 14, compressionLevel: 1, renderSize: 320 },
-          { fps: 18, quality: 12, compressionLevel: 2, renderSize: 256 },
-          { fps: 12, quality: 8, compressionLevel: 2, renderSize: 256 },
+          { fps: 30, quality: 34, compressionLevel: 1, renderSize: 512 },
+          { fps: 30, quality: 22, compressionLevel: 1, renderSize: 384 },
+          { fps: 24, quality: 18, compressionLevel: 1, renderSize: 320 },
+          { fps: 24, quality: 12, compressionLevel: 1, renderSize: 256 },
+          { fps: 20, quality: 10, compressionLevel: 1, renderSize: 224 },
+          { fps: 18, quality: 6, compressionLevel: 1, renderSize: 192 },
         ]
       : safeDuration <= 7
       ? [
-          { fps: 24, quality: 24, compressionLevel: 1, renderSize: 512 },
-          { fps: 24, quality: 16, compressionLevel: 1, renderSize: 384 },
-          { fps: 20, quality: 14, compressionLevel: 1, renderSize: 320 },
-          { fps: 18, quality: 12, compressionLevel: 2, renderSize: 256 },
-          { fps: 14, quality: 10, compressionLevel: 2, renderSize: 256 },
-          { fps: 10, quality: 8, compressionLevel: 2, renderSize: 256 },
+          { fps: 24, quality: 22, compressionLevel: 1, renderSize: 384 },
+          { fps: 24, quality: 14, compressionLevel: 1, renderSize: 320 },
+          { fps: 24, quality: 10, compressionLevel: 1, renderSize: 256 },
+          { fps: 20, quality: 8, compressionLevel: 1, renderSize: 224 },
+          { fps: 18, quality: 6, compressionLevel: 1, renderSize: 192 },
+          { fps: 16, quality: 5, compressionLevel: 1, renderSize: 160 },
         ]
       : [
-          { fps: 20, quality: 18, compressionLevel: 1, renderSize: 384 },
-          { fps: 18, quality: 14, compressionLevel: 1, renderSize: 320 },
-          { fps: 16, quality: 12, compressionLevel: 2, renderSize: 256 },
-          { fps: 14, quality: 10, compressionLevel: 2, renderSize: 256 },
-          { fps: 10, quality: 8, compressionLevel: 2, renderSize: 256 },
-          { fps: 8, quality: 6, compressionLevel: 2, renderSize: 256 },
+          { fps: 20, quality: 10, compressionLevel: 1, renderSize: 256 },
+          { fps: 18, quality: 8, compressionLevel: 1, renderSize: 224 },
+          { fps: 16, quality: 6, compressionLevel: 1, renderSize: 192 },
+          { fps: 15, quality: 4, compressionLevel: 1, renderSize: 160 },
+          { fps: 15, quality: 3, compressionLevel: 2, renderSize: 144 },
+          { fps: 14, quality: 2, compressionLevel: 2, renderSize: 128 },
         ];
 
   const fallbackPresets: WebpPreset[] = [
-    { fps: 8, quality: 5, compressionLevel: 3, renderSize: 192 },
-    { fps: 6, quality: 4, compressionLevel: 4, renderSize: 160 },
-    { fps: 5, quality: 2, compressionLevel: 4, renderSize: 128 },
-    { fps: 4, quality: 1, compressionLevel: 4, renderSize: 128 },
+    { fps: 12, quality: 3, compressionLevel: 2, renderSize: 144 },
+    { fps: 10, quality: 3, compressionLevel: 2, renderSize: 144 },
+    { fps: 8, quality: 2, compressionLevel: 3, renderSize: 128 },
+    { fps: 5, quality: 1, compressionLevel: 4, renderSize: 128 },
   ];
 
   const resolvedPresets: WebpPreset[] = [];
@@ -436,19 +580,36 @@ export async function encodeBoundedAnimatedWebp(
   const emojis = exifMeta?.emojis ?? [DEFAULT_EMOJI];
 
   let lastSize = 0;
-  for (let i = 0; i < resolvedPresets.length; i++) {
-    const preset = resolvedPresets[i];
-    const rawWebp = await encodeAnimatedWebp(inputPath, outputPath, safeDuration, preset);
-    const withExif = injectWebpExif(rawWebp, packName, publisher, emojis);
-    lastSize = withExif.length;
-    if (withExif.length <= MAX_STICKER_WEBP_BYTES) {
-      console.log(
-        `[AudioSticker] WebP listo: ${(withExif.length / 1024).toFixed(1)}KB @ ${preset.fps}fps (q=${preset.quality}, src=${preset.renderSize}px)`
-      );
-      return withExif;
+  const startedAt = Date.now();
+
+  try {
+    for (let i = 0; i < resolvedPresets.length; i++) {
+      const preset = resolvedPresets[i];
+      const rawWebp = await encodeAnimatedWebp(effectiveInput, outputPath, safeDuration, preset, encoder);
+      const withExif = injectWebpExif(rawWebp, packName, publisher, emojis);
+      lastSize = withExif.length;
+      if (withExif.length <= MAX_STICKER_WEBP_BYTES) {
+        console.log(
+          `[AudioSticker] WebP listo (${encoder}): ${(withExif.length / 1024).toFixed(1)}KB @ ${preset.fps}fps (q=${preset.quality}, src=${preset.renderSize}px)`
+        );
+        return withExif;
+      }
+
+      if (Date.now() - startedAt > WEBP_TOTAL_BUDGET_MS && i < resolvedPresets.length - 1) {
+        i = Math.max(i, resolvedPresets.length - 3);
+        continue;
+      }
+
+      const lastIndex = resolvedPresets.length - 1;
+      if (withExif.length > MAX_STICKER_WEBP_BYTES * 2.1 && i + 2 < lastIndex) {
+        i += 2;
+      } else if (withExif.length > MAX_STICKER_WEBP_BYTES * 1.45 && i + 1 < lastIndex) {
+        i += 1;
+      }
     }
-    if (withExif.length > MAX_STICKER_WEBP_BYTES * 1.9 && i + 2 < resolvedPresets.length) {
-      i++;
+  } finally {
+    if (effectiveInput !== inputPath) {
+      await fs.promises.unlink(proxyPath).catch(() => {});
     }
   }
 
@@ -464,6 +625,7 @@ async function encodeOggOpus(
   durationSec: number,
   bitrate: string
 ): Promise<Buffer> {
+  const safeDur = durationSec.toFixed(3);
   try {
     await runFfmpeg([
       "-loglevel",
@@ -473,7 +635,7 @@ async function encodeOggOpus(
       "-i",
       inputPath,
       "-t",
-      durationSec.toFixed(3),
+      safeDur,
       "-vn",
       "-sn",
       "-dn",
@@ -484,13 +646,13 @@ async function encodeOggOpus(
       "-map_chapters",
       "-1",
       "-af",
-      "aresample=48000:async=1:first_pts=0,aformat=channel_layouts=mono",
+      `atrim=0:${safeDur},asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,aformat=channel_layouts=mono`,
       "-c:a",
       "libopus",
       "-b:a",
       bitrate,
       "-vbr",
-      "on",
+      "constrained",
       "-compression_level",
       "10",
       "-frame_duration",
@@ -525,25 +687,48 @@ async function encodeOggOpus(
   return buf;
 }
 
-export async function extractAudioStickerFromVideo(
-  videoBuffer: Buffer,
+async function encodeBoundedOggOpus(
+  inputPath: string,
+  outputPath: string,
+  durationSec: number
+): Promise<Buffer> {
+  const bitrates =
+    durationSec > 6
+      ? ["24k", "16k", "12k", "8k"]
+      : ["32k", "24k", "16k", "12k", "8k"];
+
+  for (const bitrate of bitrates) {
+    const candidate = await encodeOggOpus(inputPath, outputPath, durationSec, bitrate);
+    if (candidate.length <= MAX_AUDIO_BYTES) {
+      return candidate;
+    }
+  }
+
+  throw new AudioStickerError(
+    "AUDIO_TOO_LARGE",
+    "El audio resultó demasiado pesado para WhatsApp."
+  );
+}
+
+export async function extractAudioStickerFromFile(
+  inputPath: string,
   hintSeconds?: number
 ): Promise<PreparedAudioSticker> {
-  if (videoBuffer.length > AUDIO_STICKER_MAX_SOURCE_BYTES) {
+  const stat = await fs.promises.stat(inputPath);
+  if (stat.size > AUDIO_STICKER_MAX_SOURCE_BYTES) {
     throw new AudioStickerError(
       "VIDEO_TOO_LARGE",
-      "El video supera el límite de 20 MB."
+      "El video supera el límite de 50 MB."
     );
   }
 
   await fs.promises.mkdir(TEMP_DIR, { recursive: true });
   const tempId = crypto.randomBytes(6).toString("hex");
-  const inputPath = path.join(TEMP_DIR, `sa_${tempId}_in.mp4`);
   const webpPath = path.join(TEMP_DIR, `sa_${tempId}_out.webp`);
   const oggPath = path.join(TEMP_DIR, `sa_${tempId}_out.ogg`);
 
   const cleanup = async () => {
-    for (const file of [inputPath, webpPath, oggPath]) {
+    for (const file of [webpPath, oggPath]) {
       try {
         if (fs.existsSync(file)) await fs.promises.unlink(file);
       } catch {}
@@ -551,32 +736,14 @@ export async function extractAudioStickerFromVideo(
   };
 
   try {
-    await fs.promises.writeFile(inputPath, videoBuffer);
-
-    const probedSource = await probeDurationSeconds(inputPath);
-    const rawDuration = probedSource ?? hintSeconds ?? STICKER_EFFECTIVE_MAX_SEC;
+    const probedMeta = await probeVideoMeta(inputPath);
+    const rawDuration = probedMeta.durationSec ?? hintSeconds ?? STICKER_EFFECTIVE_MAX_SEC;
     const targetDuration = Math.max(
       0.5,
       Math.min(STICKER_EFFECTIVE_MAX_SEC, rawDuration)
     );
 
-    // Escala de bitrates pensada para mantenerse debajo de 60 KB (1 chunk sin depender de streamingSidecar)
-    const bitrates = ["32k", "24k", "16k"];
-    let audioBuffer: Buffer | null = null;
-    for (const bitrate of bitrates) {
-      const candidate = await encodeOggOpus(inputPath, oggPath, targetDuration, bitrate);
-      if (candidate.length <= MAX_AUDIO_BYTES) {
-        audioBuffer = candidate;
-        break;
-      }
-    }
-
-    if (!audioBuffer) {
-      throw new AudioStickerError(
-        "AUDIO_TOO_LARGE",
-        "El audio resultó demasiado pesado para WhatsApp."
-      );
-    }
+    let audioBuffer = await encodeBoundedOggOpus(inputPath, oggPath, targetDuration);
 
     let probedAudioSec = await probeDurationSeconds(oggPath);
     if (!probedAudioSec || probedAudioSec < MIN_AUDIO_DURATION_SEC) {
@@ -586,10 +753,10 @@ export async function extractAudioStickerFromVideo(
       );
     }
 
-    // Si por padding de Opus el archivo final supera 10.0s, re-recortar con margen de seguridad
+    // Si por padding de Opus el archivo final supera 10.0s, re-recortar con margen de seguridad y validar <= 60 KB
     if (probedAudioSec > STICKER_MAX_DURATION_SEC) {
       const tighterSec = Math.min(targetDuration, 9.5);
-      audioBuffer = await encodeOggOpus(inputPath, oggPath, tighterSec, "24k");
+      audioBuffer = await encodeBoundedOggOpus(inputPath, oggPath, tighterSec);
       probedAudioSec = await probeDurationSeconds(oggPath);
       if (!probedAudioSec || probedAudioSec < MIN_AUDIO_DURATION_SEC) {
         throw new AudioStickerError(
@@ -603,7 +770,17 @@ export async function extractAudioStickerFromVideo(
       0.5,
       Math.min(targetDuration, probedAudioSec, STICKER_EFFECTIVE_MAX_SEC)
     );
-    const webpWithExif = await encodeBoundedAnimatedWebp(inputPath, webpPath, visualDuration);
+    const webpWithExif = await encodeBoundedAnimatedWebp(
+      inputPath,
+      webpPath,
+      visualDuration,
+      undefined,
+      {
+        durationSec: probedMeta.durationSec,
+        fps: probedMeta.fps,
+        fileSizeBytes: stat.size,
+      }
+    );
 
     const clampedSeconds = Math.max(
       1,
@@ -617,6 +794,29 @@ export async function extractAudioStickerFromVideo(
     };
   } finally {
     await cleanup();
+  }
+}
+
+export async function extractAudioStickerFromVideo(
+  videoBuffer: Buffer,
+  hintSeconds?: number
+): Promise<PreparedAudioSticker> {
+  if (videoBuffer.length > AUDIO_STICKER_MAX_SOURCE_BYTES) {
+    throw new AudioStickerError(
+      "VIDEO_TOO_LARGE",
+      "El video supera el límite de 50 MB."
+    );
+  }
+
+  await fs.promises.mkdir(TEMP_DIR, { recursive: true });
+  const tempId = crypto.randomBytes(6).toString("hex");
+  const inputPath = path.join(TEMP_DIR, `sa_${tempId}_in.mp4`);
+
+  try {
+    await fs.promises.writeFile(inputPath, videoBuffer);
+    return await extractAudioStickerFromFile(inputPath, hintSeconds);
+  } finally {
+    await fs.promises.unlink(inputPath).catch(() => {});
   }
 }
 

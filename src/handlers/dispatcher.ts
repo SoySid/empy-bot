@@ -283,12 +283,11 @@ export async function dispatchMessage(sock: WASocket, msg: proto.IWebMessageInfo
   }
 
   // 5. Extracción y normalización de contenido y contexto
-  const normalizedMsg =
-    rawMsg?.ephemeralMessage?.message ||
+  const normalizedMsg = unwrapMediaMessage(
     rawMsg?.viewOnceMessage?.message ||
     rawMsg?.viewOnceMessageV2?.message ||
-    rawMsg?.documentWithCaptionMessage?.message ||
-    rawMsg;
+    rawMsg
+  );
 
   const hasMedia = !!(
     normalizedMsg?.imageMessage ||
@@ -346,11 +345,11 @@ export async function dispatchMessage(sock: WASocket, msg: proto.IWebMessageInfo
     normalizedMsg?.audioMessage?.contextInfo ||
     normalizedMsg?.stickerMessage?.contextInfo;
 
-  const quotedMsg = contextInfo?.quotedMessage;
+  const quotedMsg = unwrapMediaMessage(contextInfo?.quotedMessage);
   const quotedParticipant = contextInfo?.participant
     ? normalizeToPhoneJid(contextInfo.participant)
     : "";
-  const mentionedJidList = contextInfo?.mentionedJid || [];
+  const mentionedJidList: string[] = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
 
   // 8. Resolución en base de datos con identidades canónicas
   const senderProfile = await resolveOrRegisterUser(senderRaw, msg.pushName);
