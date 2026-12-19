@@ -151,6 +151,8 @@ Es posible anteponer etiquetas entre corchetes para alterar la entonación del m
 | Comando | Alias | Descripción |
 | :--- | :--- | :--- |
 | `!descargar <url>` | `!d`, `!dl`, `!download`, `!tt`, `!tk`, `!tiktok`, `!x`, `!twitter`, `!fb`, `!facebook`, `!ig`, `!instagram` | Descarga videos de TikTok, Twitter/X, Facebook o Instagram por enlace directo o respondiendo al mensaje. |
+| `!ds <url>` | `!dlsticker`, `!descargarsticker` | Descarga una imagen o video desde un enlace y lo envía directamente como sticker (sin pasar por video en el chat). |
+| `!dsa <url>` | `!dlstickeraudio`, `!dlsoundsticker`, `!descargarstickeraudio` | Descarga un video desde un enlace y lo envía directamente como sticker con sonido nativo de WhatsApp (hasta 10 s). |
 
 ---
 

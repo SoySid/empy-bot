@@ -100,7 +100,7 @@ function detectAudioFormat(buffer: Buffer, mediaResult: MediaDownloadResult): { 
   return { mimetype: "audio/mpeg", ext: "mp3" };
 }
 
-async function fetchMediaResultBuffer(mediaResult: MediaDownloadResult): Promise<Buffer> {
+export async function fetchMediaResultBuffer(mediaResult: MediaDownloadResult): Promise<Buffer> {
   if (mediaResult.buffer) return mediaResult.buffer;
   if (!mediaResult.url) throw new Error("No se obtuvo contenido descargable.");
   if (!isSafePublicUrl(mediaResult.url)) throw new Error("Destino no permitido por directiva de seguridad.");

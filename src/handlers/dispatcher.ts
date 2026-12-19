@@ -71,6 +71,13 @@ const ALLOWED_PRIVATE_STICKER_COMMANDS = new Set([
   "sa",
   "stickeraudio",
   "audiosticker",
+  "ds",
+  "dlsticker",
+  "descargarsticker",
+  "dsa",
+  "dlstickeraudio",
+  "dlsoundsticker",
+  "descargarstickeraudio",
 ]);
 
 function extractNormalizedPrefixCommand(body: string): string | null {
@@ -154,7 +161,7 @@ export async function dispatchMessage(sock: WASocket, msg: proto.IWebMessageInfo
     }
   }
 
-  // 3. Cerrojo estricto fail-closed: DMs solo para misiones activas y !s / !sa de integrantes del grupo objetivo
+  // 3. Cerrojo estricto fail-closed: DMs solo para misiones activas y !s / !sa / !ds / !dsa de integrantes del grupo objetivo
   const remoteJid = msg.key.remoteJid;
   if (!remoteJid) return;
 

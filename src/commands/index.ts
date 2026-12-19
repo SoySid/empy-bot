@@ -10,6 +10,7 @@ import { stickerCommand } from "./sticker.js";
 import { audioCommand } from "./audio.js";
 import { tomasCommand } from "./tomas.js";
 import { downloadCommand, mp3Command } from "./download.js";
+import { dsCommand, dsaCommand } from "./ds.js";
 import { tokensCommand } from "./tokens.js";
 import { reactionCommand } from "./reaction.js";
 import { summaryCommand } from "./summary.js";
@@ -126,6 +127,8 @@ const staticCommands: Command[] = [
   stickerCommand,
   audioCommand,
   downloadCommand,
+  dsCommand,
+  dsaCommand,
   mp3Command,
   tokensCommand,
   reactionCommand,
