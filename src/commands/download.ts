@@ -6,6 +6,7 @@ import {
   MediaDownloadResult,
   isSafePublicUrl,
 } from "../services/media.service.js";
+import { compressHeavyVideoIfNeeded } from "../services/video-compress.service.js";
 import axios from "axios";
 
 const URL_REGEX = /(https?:\/\/[^\s]+)/gi;
@@ -182,10 +183,11 @@ export const downloadCommand: Command = {
       const buffer = await fetchMediaResultBuffer(mediaResult);
 
       if (mediaResult.type === "video") {
+        const { buffer: finalVideoBuffer } = await compressHeavyVideoIfNeeded(buffer);
         await sock.sendMessage(
           remoteJid,
           {
-            video: buffer,
+            video: finalVideoBuffer,
             caption: mediaResult.caption || "Acá tenés el video",
             mimetype: "video/mp4",
           },

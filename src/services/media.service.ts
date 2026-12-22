@@ -369,7 +369,7 @@ export async function downloadWithYtDlp(
     "--max-filesize",
     "50M",
     "-f",
-    "b[ext=mp4]/b/bv*[ext=mp4]+ba[ext=m4a]/best",
+    "b[ext=mp4][height<=720]/bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[height<=720]/b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/best",
     "-N",
     "8",
     "--http-chunk-size",
