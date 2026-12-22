@@ -8,6 +8,7 @@ import crypto from "crypto";
 import { Readable } from "stream";
 import { prisma } from "./db/prisma.js";
 import {
+  MAX_ANIMATED_STICKER_WEBP_BYTES,
   STICKER_EFFECTIVE_MAX_SEC,
   encodeBoundedAnimatedWebp,
   probeDurationSeconds,
@@ -483,11 +484,18 @@ export async function createAnimatedStickerFromFile(
     const rawDuration = probedSource ?? hintSeconds ?? STICKER_EFFECTIVE_MAX_SEC;
     const targetDuration = Math.max(0.5, Math.min(STICKER_EFFECTIVE_MAX_SEC, rawDuration));
 
-    return await encodeBoundedAnimatedWebp(inputPath, outputPath, targetDuration, {
-      packName: "Empy-Bot",
-      publisher: "Empy Stickers",
-      emojis: ["✨"],
-    });
+    return await encodeBoundedAnimatedWebp(
+      inputPath,
+      outputPath,
+      targetDuration,
+      {
+        packName: "Empy-Bot",
+        publisher: "Empy Stickers",
+        emojis: ["✨"],
+      },
+      undefined,
+      MAX_ANIMATED_STICKER_WEBP_BYTES
+    );
   } finally {
     await fs.promises.unlink(outputPath).catch(() => {});
   }
@@ -527,13 +535,14 @@ async function fastAnimatedStickerToVideo(stickerBuffer: Buffer, outputPath: str
   }
 
   const delays = metadata.delay as number[] | undefined;
-  let fps = 12;
+  let fps = 24;
   if (delays && delays.length > 0) {
     const avgDelayMs = delays.reduce((a, b) => a + b, 0) / delays.length;
     if (avgDelayMs > 0) {
-      fps = Math.min(30, Math.max(1, Math.round(1000 / avgDelayMs)));
+      fps = Math.min(60, Math.max(1, Math.round(1000 / avgDelayMs)));
     }
   }
+  const outputFps = Math.min(30, fps);
 
   const { data: rawFrames } = await image
     .ensureAlpha()
@@ -545,7 +554,7 @@ async function fastAnimatedStickerToVideo(stickerBuffer: Buffer, outputPath: str
     throw new Error("Buffer corrupto");
   }
 
-  const maxAllowedFrames = 60;
+  const maxAllowedFrames = 300;
   const usableFrames = Math.min(maxAllowedFrames, Math.floor(rawFrames.length / frameSize));
   const trimmedFrames = rawFrames.subarray(0, usableFrames * frameSize);
 
@@ -564,7 +573,7 @@ async function fastAnimatedStickerToVideo(stickerBuffer: Buffer, outputPath: str
         "-c:v libx264",
         "-preset ultrafast",
         "-movflags +faststart",
-        "-vf scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=black,fps=12",
+        `-vf scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,fps=${outputFps}`,
         "-an",
       ])
       .toFormat("mp4")
@@ -607,7 +616,7 @@ export async function animatedStickerToVideo(stickerBuffer: Buffer): Promise<Buf
             "-c:v libx264",
             "-preset ultrafast",
             "-movflags +faststart",
-            "-vf scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=black,fps=12",
+            "-vf scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,fps=24",
             "-an",
           ])
           .toFormat("mp4")

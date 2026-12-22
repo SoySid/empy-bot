@@ -10,6 +10,7 @@ import { FFMPEG_PATH } from "../src/config/ffmpeg.js";
 import {
   AUDIO_STICKER_MIME,
   AudioStickerError,
+  MAX_ANIMATED_STICKER_WEBP_BYTES,
   MAX_STICKER_WEBP_BYTES,
   STICKER_MAX_DURATION_SEC,
   attachAudioToStickerMessage,
@@ -223,14 +224,14 @@ async function runTests(): Promise<void> {
     `   OK en ${elapsedMs}ms: WebP=${(prepared.webpBuffer.length / 1024).toFixed(1)}KB (${totalWebpMs}ms @ ${effectiveFps.toFixed(1)}fps), OGG=${(prepared.audioBuffer.length / 1024).toFixed(1)}KB (${probedOggSec?.toFixed(2)}s), dur=${prepared.seconds}s`
   );
 
-  console.log("1b. Probando !s (createAnimatedSticker) con video de 15s -> recorte <= 10s y WebP <= 500KB...");
+  console.log("1b. Probando !s (createAnimatedSticker) con video de 15s -> recorte <= 10s y WebP <= 950KB...");
   const sWebp = await createAnimatedSticker(longAvVideo, 15);
   assert.equal(sWebp.toString("ascii", 0, 4), "RIFF");
   assert.equal(sWebp.toString("ascii", 8, 12), "WEBP");
   assert.ok(sWebp.includes(Buffer.from("EXIF")), "El WebP de !s debe incluir EXIF");
   assert.ok(
-    sWebp.length <= MAX_STICKER_WEBP_BYTES,
-    `El WebP de !s debe pesar <= 500 KB (fue ${(sWebp.length / 1024).toFixed(1)} KB)`
+    sWebp.length <= MAX_ANIMATED_STICKER_WEBP_BYTES,
+    `El WebP de !s debe pesar <= 950 KB (fue ${(sWebp.length / 1024).toFixed(1)} KB)`
   );
   const sMeta = await sharp(sWebp, { animated: true }).metadata();
   await assertFullCanvasWebp(sWebp, "!s 15s");
@@ -277,7 +278,7 @@ async function runTests(): Promise<void> {
     `   OK 3s @ 30fps: WebP=${(smoothSticker.webpBuffer.length / 1024).toFixed(1)}KB (${smoothMs}ms @ ${smoothFps.toFixed(1)}fps)`
   );
 
-  console.log("1e. Probando video de alta entropía 10s @ 30fps -> presets de respaldo mantienen WebP <= 500KB...");
+  console.log("1e. Probando video de alta entropía 10s @ 30fps -> presets de respaldo mantienen WebP <= 950KB...");
   const noisyVid = generateTestVideo(true, 10, {
     rate: 30,
     highRes: true,
@@ -285,11 +286,49 @@ async function runTests(): Promise<void> {
   });
   const noisySticker = await createAnimatedSticker(noisyVid, 10);
   assert.ok(
-    noisySticker.length <= MAX_STICKER_WEBP_BYTES,
-    `Alta entropía 10s: WebP debe pesar <= 500 KB (fue ${(noisySticker.length / 1024).toFixed(1)} KB)`
+    noisySticker.length <= MAX_ANIMATED_STICKER_WEBP_BYTES,
+    `Alta entropía 10s: WebP debe pesar <= 950 KB (fue ${(noisySticker.length / 1024).toFixed(1)} KB)`
   );
   await assertFullCanvasWebp(noisySticker, "!s alta entropía 10s");
   console.log(`   OK alta entropía 10s: WebP=${(noisySticker.length / 1024).toFixed(1)}KB`);
+
+  console.log("1h. Probando !s corto 2.0s @ 60fps -> alta fluidez (>= 40 fps) y WebP <= 950KB...");
+  const fps60Vid = generateTestVideo(true, 2, { rate: 60, size: "512x512" });
+  const fps60Sticker = await createAnimatedSticker(fps60Vid, 2);
+  assert.ok(
+    fps60Sticker.length <= MAX_ANIMATED_STICKER_WEBP_BYTES,
+    `!s 2s @ 60fps: WebP debe pesar <= 950 KB (fue ${(fps60Sticker.length / 1024).toFixed(1)} KB)`
+  );
+  await assertFullCanvasWebp(fps60Sticker, "!s 2s 60fps");
+  const fps60Meta = await sharp(fps60Sticker, { animated: true }).metadata();
+  const fps60Ms = (fps60Meta.delay || []).reduce((acc, d) => acc + d, 0);
+  const fps60Effective = (fps60Meta.pages || 0) / (fps60Ms / 1000);
+  assert.ok(
+    fps60Effective >= 40,
+    `!s 2s @ 60fps debe lograr >= 40 fps (fue ${fps60Effective.toFixed(1)} fps)`
+  );
+  console.log(
+    `   OK !s 2s @ 60fps: WebP=${(fps60Sticker.length / 1024).toFixed(1)}KB (${fps60Ms}ms @ ${fps60Effective.toFixed(1)}fps)`
+  );
+
+  console.log("1i. Probando !s medio 4.8s @ 30fps -> 30fps HD y WebP <= 950KB...");
+  const medVid = generateTestVideo(true, 4.8, { rate: 30, size: "512x512" });
+  const medSticker = await createAnimatedSticker(medVid, 4.8);
+  assert.ok(
+    medSticker.length <= MAX_ANIMATED_STICKER_WEBP_BYTES,
+    `!s 4.8s @ 30fps: WebP debe pesar <= 950 KB (fue ${(medSticker.length / 1024).toFixed(1)} KB)`
+  );
+  await assertFullCanvasWebp(medSticker, "!s 4.8s 30fps");
+  const medMeta = await sharp(medSticker, { animated: true }).metadata();
+  const medMs = (medMeta.delay || []).reduce((acc, d) => acc + d, 0);
+  const medEffective = (medMeta.pages || 0) / (medMs / 1000);
+  assert.ok(
+    medEffective >= 28,
+    `!s 4.8s @ 30fps debe lograr >= 28 fps (fue ${medEffective.toFixed(1)} fps)`
+  );
+  console.log(
+    `   OK !s 4.8s @ 30fps: WebP=${(medSticker.length / 1024).toFixed(1)}KB (${medMs}ms @ ${medEffective.toFixed(1)}fps)`
+  );
 
   console.log("1f. Probando video largo (35s 1080p) vía extractAudioStickerFromFile -> pre-recorte proxy + <= 500KB + OGG <= 60KB...");
   const longHdPath = path.join(os.tmpdir(), `empy_sa_longhd_${Date.now()}.mp4`);

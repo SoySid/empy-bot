@@ -9,7 +9,7 @@ import {
   prepareWAMessageMedia,
   proto,
 } from "@whiskeysockets/baileys";
-import { FFMPEG_PATH } from "../config/ffmpeg.js";
+import { FFMPEG_PATH, getAnimatedWebpEncoder } from "../config/ffmpeg.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -20,13 +20,15 @@ export const AUDIO_STICKER_MAX_SOURCE_BYTES = 50 * 1024 * 1024;
 export const AUDIO_STICKER_MIME = "audio/ogg; codecs=opus";
 
 export const MAX_STICKER_WEBP_BYTES = 500 * 1024;
+export const MAX_ANIMATED_STICKER_WEBP_BYTES = 950 * 1024;
+export const STICKER_MAX_FPS = 60;
 const MAX_AUDIO_BYTES = 60 * 1024;
 const MIN_AUDIO_DURATION_SEC = 0.25;
 const TEMP_DIR = path.resolve(process.cwd(), "temp");
 const DEFAULT_EMOJI = "🔊";
 const PROXY_TRIGGER_DURATION_SEC = 11;
 const PROXY_TRIGGER_BYTES = 4 * 1024 * 1024;
-const WEBP_TOTAL_BUDGET_MS = 45_000;
+const WEBP_TOTAL_BUDGET_MS = 90_000;
 
 const MAX_HEAVY_CONCURRENT_JOBS = 1;
 const MAX_HEAVY_QUEUED_JOBS = 6;
@@ -395,7 +397,7 @@ async function encodeAnimatedWebp(
   // Si el bitrate exige bajar detalle, re-escalamos a 512x512 completo en vez de rellenar con bordes transparentes.
   const vf =
     renderSize >= 512
-      ? `fps=${fps},scale=512:512:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=512:512,format=yuv420p,setsar=1`
+      ? `fps=${fps},scale=512:512:force_original_aspect_ratio=increase:flags=lanczos,crop=512:512,format=yuv420p,setsar=1`
       : `fps=${fps},scale=${renderSize}:${renderSize}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${renderSize}:${renderSize},scale=512:512:flags=bilinear,format=yuv420p,setsar=1`;
 
   await runFfmpeg(
@@ -431,7 +433,7 @@ async function encodeAnimatedWebp(
       String(quality),
       outputPath,
     ],
-    35_000
+    60_000
   );
   return fs.promises.readFile(outputPath);
 }
@@ -445,7 +447,8 @@ async function prepareStickerProxyVideo(
   proxyPath: string,
   durationSec: number,
   sourceDurationSec: number | null,
-  sourceBytes: number
+  sourceBytes: number,
+  targetMaxFps: number
 ): Promise<string> {
   const needsProxy =
     (sourceDurationSec !== null && sourceDurationSec > PROXY_TRIGGER_DURATION_SEC) ||
@@ -456,6 +459,7 @@ async function prepareStickerProxyVideo(
 
   try {
     const clipSec = Math.min(STICKER_MAX_DURATION_SEC, durationSec + 0.15);
+    const proxyFps = Math.max(12, Math.min(STICKER_MAX_FPS, Math.round(targetMaxFps)));
     await runFfmpeg(
       [
         "-loglevel",
@@ -469,7 +473,7 @@ async function prepareStickerProxyVideo(
         "-t",
         clipSec.toFixed(3),
         "-vf",
-        "fps=30,scale=512:512:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=512:512,setsar=1",
+        `fps=${proxyFps},scale=512:512:force_original_aspect_ratio=increase:flags=lanczos,crop=512:512,setsar=1`,
         "-an",
         "-sn",
         "-dn",
@@ -495,16 +499,103 @@ async function prepareStickerProxyVideo(
   return inputPath;
 }
 
+function buildAnimatedWebpPresets(
+  safeDuration: number,
+  maxFps: number,
+  maxBytes: number
+): WebpPreset[] {
+  const isHighBudget = maxBytes > 600 * 1024;
+  const isHighFpsSource = maxFps >= 45;
+
+  let basePresets: WebpPreset[];
+  if (isHighFpsSource && safeDuration <= 3.5) {
+    const startQ = safeDuration <= 2.2 ? (isHighBudget ? 65 : 50) : isHighBudget ? 52 : 38;
+    basePresets = isHighBudget
+      ? [
+          { fps: 60, quality: startQ, compressionLevel: 1, renderSize: 512 },
+          { fps: 60, quality: 42, compressionLevel: 1, renderSize: 512 },
+          { fps: 50, quality: 38, compressionLevel: 1, renderSize: 512 },
+          { fps: 45, quality: 32, compressionLevel: 1, renderSize: 448 },
+          { fps: 30, quality: 36, compressionLevel: 1, renderSize: 512 },
+          { fps: 30, quality: 24, compressionLevel: 1, renderSize: 384 },
+        ]
+      : [
+          { fps: 60, quality: startQ, compressionLevel: 1, renderSize: 512 },
+          { fps: 50, quality: 32, compressionLevel: 1, renderSize: 448 },
+          { fps: 45, quality: 26, compressionLevel: 1, renderSize: 384 },
+          { fps: 30, quality: 30, compressionLevel: 1, renderSize: 512 },
+          { fps: 30, quality: 22, compressionLevel: 1, renderSize: 384 },
+          { fps: 24, quality: 16, compressionLevel: 1, renderSize: 320 },
+        ];
+  } else if (safeDuration <= 5.5) {
+    basePresets = isHighBudget
+      ? [
+          { fps: 30, quality: 65, compressionLevel: 1, renderSize: 512 },
+          { fps: 30, quality: 45, compressionLevel: 1, renderSize: 512 },
+          { fps: 30, quality: 30, compressionLevel: 1, renderSize: 384 },
+          { fps: 24, quality: 24, compressionLevel: 1, renderSize: 384 },
+          { fps: 24, quality: 18, compressionLevel: 1, renderSize: 320 },
+          { fps: 20, quality: 14, compressionLevel: 1, renderSize: 256 },
+        ]
+      : [
+          { fps: 30, quality: 50, compressionLevel: 1, renderSize: 512 },
+          { fps: 30, quality: 34, compressionLevel: 1, renderSize: 512 },
+          { fps: 30, quality: 22, compressionLevel: 1, renderSize: 384 },
+          { fps: 24, quality: 18, compressionLevel: 1, renderSize: 320 },
+          { fps: 24, quality: 12, compressionLevel: 1, renderSize: 256 },
+          { fps: 20, quality: 10, compressionLevel: 1, renderSize: 224 },
+        ];
+  } else {
+    basePresets = isHighBudget
+      ? [
+          { fps: 30, quality: 38, compressionLevel: 1, renderSize: 512 },
+          { fps: 24, quality: 24, compressionLevel: 1, renderSize: 384 },
+          { fps: 20, quality: 16, compressionLevel: 1, renderSize: 256 },
+          { fps: 18, quality: 12, compressionLevel: 1, renderSize: 224 },
+          { fps: 16, quality: 8, compressionLevel: 1, renderSize: 192 },
+          { fps: 15, quality: 5, compressionLevel: 2, renderSize: 160 },
+        ]
+      : [
+          { fps: 20, quality: 10, compressionLevel: 1, renderSize: 256 },
+          { fps: 18, quality: 8, compressionLevel: 1, renderSize: 224 },
+          { fps: 16, quality: 6, compressionLevel: 1, renderSize: 192 },
+          { fps: 15, quality: 4, compressionLevel: 1, renderSize: 160 },
+          { fps: 15, quality: 3, compressionLevel: 2, renderSize: 144 },
+          { fps: 14, quality: 2, compressionLevel: 2, renderSize: 128 },
+        ];
+  }
+
+  const fallbackPresets: WebpPreset[] = [
+    { fps: 15, quality: 4, compressionLevel: 2, renderSize: 160 },
+    { fps: 12, quality: 3, compressionLevel: 2, renderSize: 144 },
+    { fps: 10, quality: 3, compressionLevel: 2, renderSize: 144 },
+    { fps: 8, quality: 2, compressionLevel: 3, renderSize: 128 },
+    { fps: 5, quality: 1, compressionLevel: 4, renderSize: 128 },
+  ];
+
+  const resolved: WebpPreset[] = [];
+  const seen = new Set<string>();
+  for (const p of [...basePresets, ...fallbackPresets]) {
+    const clampedFps = Math.min(p.fps, maxFps);
+    const key = `${clampedFps}:${p.quality}:${p.renderSize}:${p.compressionLevel}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    resolved.push({ ...p, fps: clampedFps });
+  }
+  return resolved;
+}
+
 /**
- * Codifica un WebP animado 512x512 con chunk EXIF garantizando peso <= 500 KB,
- * priorizando la mayor fluidez posible (18-30 fps con libwebp_anim) según duración y FPS origen.
+ * Codifica un WebP animado 512x512 con chunk EXIF garantizando peso <= maxBytes,
+ * priorizando la mayor fluidez posible (hasta 60 fps con libwebp_anim) según duración y FPS origen.
  */
 export async function encodeBoundedAnimatedWebp(
   inputPath: string,
   outputPath: string,
   durationSec: number,
   exifMeta?: StickerExifMeta,
-  sourceMeta?: { durationSec?: number | null; fps?: number | null; fileSizeBytes?: number }
+  sourceMeta?: { durationSec?: number | null; fps?: number | null; fileSizeBytes?: number },
+  maxBytes = MAX_STICKER_WEBP_BYTES
 ): Promise<Buffer> {
   const safeDuration = Math.max(0.5, Math.min(STICKER_EFFECTIVE_MAX_SEC, durationSec));
   const probed = sourceMeta?.fps !== undefined && sourceMeta?.durationSec !== undefined
@@ -513,8 +604,9 @@ export async function encodeBoundedAnimatedWebp(
   const sourceFps = probed.fps;
   const maxFps =
     sourceFps && Number.isFinite(sourceFps)
-      ? Math.min(30, Math.max(12, Math.round(sourceFps)))
+      ? Math.min(STICKER_MAX_FPS, Math.max(12, Math.round(sourceFps)))
       : 30;
+  const targetProxyFps = safeDuration <= 3.5 ? maxFps : Math.min(30, maxFps);
 
   const sourceBytes =
     sourceMeta?.fileSizeBytes ??
@@ -525,55 +617,12 @@ export async function encodeBoundedAnimatedWebp(
     proxyPath,
     safeDuration,
     probed.durationSec,
-    sourceBytes
+    sourceBytes,
+    targetProxyFps
   );
 
-  const encoder = "libwebp" as const;
-
-  const basePresets: WebpPreset[] =
-    safeDuration <= 4
-      ? [
-          { fps: 30, quality: 34, compressionLevel: 1, renderSize: 512 },
-          { fps: 30, quality: 22, compressionLevel: 1, renderSize: 384 },
-          { fps: 24, quality: 18, compressionLevel: 1, renderSize: 320 },
-          { fps: 24, quality: 12, compressionLevel: 1, renderSize: 256 },
-          { fps: 20, quality: 10, compressionLevel: 1, renderSize: 224 },
-          { fps: 18, quality: 6, compressionLevel: 1, renderSize: 192 },
-        ]
-      : safeDuration <= 7
-      ? [
-          { fps: 24, quality: 22, compressionLevel: 1, renderSize: 384 },
-          { fps: 24, quality: 14, compressionLevel: 1, renderSize: 320 },
-          { fps: 24, quality: 10, compressionLevel: 1, renderSize: 256 },
-          { fps: 20, quality: 8, compressionLevel: 1, renderSize: 224 },
-          { fps: 18, quality: 6, compressionLevel: 1, renderSize: 192 },
-          { fps: 16, quality: 5, compressionLevel: 1, renderSize: 160 },
-        ]
-      : [
-          { fps: 20, quality: 10, compressionLevel: 1, renderSize: 256 },
-          { fps: 18, quality: 8, compressionLevel: 1, renderSize: 224 },
-          { fps: 16, quality: 6, compressionLevel: 1, renderSize: 192 },
-          { fps: 15, quality: 4, compressionLevel: 1, renderSize: 160 },
-          { fps: 15, quality: 3, compressionLevel: 2, renderSize: 144 },
-          { fps: 14, quality: 2, compressionLevel: 2, renderSize: 128 },
-        ];
-
-  const fallbackPresets: WebpPreset[] = [
-    { fps: 12, quality: 3, compressionLevel: 2, renderSize: 144 },
-    { fps: 10, quality: 3, compressionLevel: 2, renderSize: 144 },
-    { fps: 8, quality: 2, compressionLevel: 3, renderSize: 128 },
-    { fps: 5, quality: 1, compressionLevel: 4, renderSize: 128 },
-  ];
-
-  const resolvedPresets: WebpPreset[] = [];
-  const seenPreset = new Set<string>();
-  for (const p of [...basePresets, ...fallbackPresets]) {
-    const clampedFps = Math.min(p.fps, maxFps);
-    const key = `${clampedFps}:${p.quality}:${p.renderSize}:${p.compressionLevel}`;
-    if (seenPreset.has(key)) continue;
-    seenPreset.add(key);
-    resolvedPresets.push({ ...p, fps: clampedFps });
-  }
+  const encoder = await getAnimatedWebpEncoder();
+  const resolvedPresets = buildAnimatedWebpPresets(safeDuration, maxFps, maxBytes);
 
   const packName = exifMeta?.packName ?? "Empy-Bot";
   const publisher = exifMeta?.publisher ?? "Empy Sound";
@@ -588,22 +637,26 @@ export async function encodeBoundedAnimatedWebp(
       const rawWebp = await encodeAnimatedWebp(effectiveInput, outputPath, safeDuration, preset, encoder);
       const withExif = injectWebpExif(rawWebp, packName, publisher, emojis);
       lastSize = withExif.length;
-      if (withExif.length <= MAX_STICKER_WEBP_BYTES) {
+      if (withExif.length <= maxBytes) {
         console.log(
-          `[AudioSticker] WebP listo (${encoder}): ${(withExif.length / 1024).toFixed(1)}KB @ ${preset.fps}fps (q=${preset.quality}, src=${preset.renderSize}px)`
+          `[AudioSticker] WebP listo (${encoder}): ${(withExif.length / 1024).toFixed(1)}KB/${Math.round(maxBytes / 1024)}KB @ ${preset.fps}fps (q=${preset.quality}, src=${preset.renderSize}px)`
         );
         return withExif;
       }
 
       if (Date.now() - startedAt > WEBP_TOTAL_BUDGET_MS && i < resolvedPresets.length - 1) {
-        i = Math.max(i, resolvedPresets.length - 3);
+        const nextSafeIndex = Math.max(i, resolvedPresets.length - 5);
+        if (nextSafeIndex > i) {
+          i = nextSafeIndex - 1;
+        }
         continue;
       }
 
       const lastIndex = resolvedPresets.length - 1;
-      if (withExif.length > MAX_STICKER_WEBP_BYTES * 2.1 && i + 2 < lastIndex) {
+      const ratio = withExif.length / maxBytes;
+      if (ratio > 2.5 && i + 3 < lastIndex) {
         i += 2;
-      } else if (withExif.length > MAX_STICKER_WEBP_BYTES * 1.45 && i + 1 < lastIndex) {
+      } else if (ratio > 1.8 && i + 2 < lastIndex) {
         i += 1;
       }
     }
@@ -615,7 +668,7 @@ export async function encodeBoundedAnimatedWebp(
 
   throw new AudioStickerError(
     "WEBP_TOO_LARGE",
-    `El sticker animado superó el límite de 500 KB de WhatsApp (${Math.round(lastSize / 1024)} KB). Probá con un video con menos movimiento.`
+    `El sticker animado superó el límite de ${Math.round(maxBytes / 1024)} KB de WhatsApp (${Math.round(lastSize / 1024)} KB). Probá con un video con menos movimiento.`
   );
 }
 
