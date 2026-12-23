@@ -67,39 +67,58 @@ let reconnectAttempts = 0;
 let isSuspended = false;
 let cachedWaVersion: WAVersion | undefined;
 let shouldRefreshWaVersion = false;
+const rejectedWaVersions = new Set<string>();
+
+function compareWaVersions(a: WAVersion, b: WAVersion): number {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
 
 async function resolveWhatsAppVersion(forceRefresh = false): Promise<WAVersion | undefined> {
   if (cachedWaVersion && !forceRefresh) {
     return cachedWaVersion;
   }
 
-  try {
-    const waWeb = await Promise.race([
+  const candidates: Array<{ source: string; version: WAVersion }> = [];
+
+  const [waWebResult, baileysResult] = await Promise.allSettled([
+    Promise.race([
       fetchLatestWaWebVersion({}),
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 8000)),
-    ]);
-    if (waWeb?.version?.length === 3) {
-      cachedWaVersion = waWeb.version;
-      shouldRefreshWaVersion = false;
-      console.log(`[WhatsApp] Versión WA Web resuelta: ${cachedWaVersion.join(".")}`);
-      updateServerBotState({ waVersion: cachedWaVersion.join(".") });
-      return cachedWaVersion;
-    }
-  } catch (err: any) {
-    console.warn("[WhatsApp] No se pudo obtener última versión de WA Web, intentando fallback:", err?.message || err);
+    ]),
+    Promise.race([
+      fetchLatestBaileysVersion(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 8000)),
+    ]),
+  ]);
+
+  if (waWebResult.status === "fulfilled" && waWebResult.value?.version?.length === 3) {
+    candidates.push({ source: "WA Web", version: waWebResult.value.version });
+  } else if (waWebResult.status === "rejected") {
+    console.warn("[WhatsApp] No se pudo obtener última versión de WA Web:", waWebResult.reason?.message || waWebResult.reason);
   }
 
-  try {
-    const latest = await fetchLatestBaileysVersion();
-    if (latest?.version?.length === 3) {
-      cachedWaVersion = latest.version;
-      shouldRefreshWaVersion = false;
-      console.log(`[WhatsApp] Versión Baileys fallback: ${cachedWaVersion.join(".")}`);
-      updateServerBotState({ waVersion: cachedWaVersion.join(".") });
-      return cachedWaVersion;
+  if (baileysResult.status === "fulfilled" && baileysResult.value?.version?.length === 3) {
+    candidates.push({ source: "Baileys", version: baileysResult.value.version });
+  } else if (baileysResult.status === "rejected") {
+    console.warn("[WhatsApp] Falló fallback de versión Baileys:", baileysResult.reason?.message || baileysResult.reason);
+  }
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => compareWaVersions(b.version, a.version));
+    let chosen = candidates.find((c) => !rejectedWaVersions.has(c.version.join(".")));
+    if (!chosen) {
+      rejectedWaVersions.clear();
+      chosen = candidates[0];
     }
-  } catch (err: any) {
-    console.warn("[WhatsApp] Falló fallback de versión Baileys:", err?.message || err);
+
+    cachedWaVersion = chosen.version;
+    shouldRefreshWaVersion = false;
+    console.log(`[WhatsApp] Versión resuelta (${chosen.source}): ${cachedWaVersion.join(".")}`);
+    updateServerBotState({ waVersion: cachedWaVersion.join(".") });
+    return cachedWaVersion;
   }
 
   return cachedWaVersion;
@@ -287,6 +306,9 @@ async function connectToWhatsApp(): Promise<void> {
       }
 
       if (statusCode === 405) {
+        if (cachedWaVersion) {
+          rejectedWaVersions.add(cachedWaVersion.join("."));
+        }
         shouldRefreshWaVersion = true;
       }
 
@@ -320,6 +342,7 @@ async function connectToWhatsApp(): Promise<void> {
       }
     } else if (connection === "open") {
       reconnectAttempts = 0;
+      rejectedWaVersions.clear();
       console.log("\n🚀 ¡empy-bot conectado y operativo!\n");
 
       // Actualizar estado del panel web
