@@ -2153,6 +2153,11 @@ async function fetchInstagramGraphQl(shortcode: string): Promise<MediaDownloadRe
     const captionText: string | undefined =
       node?.edge_media_to_caption?.edges?.[0]?.node?.text?.trim() || undefined;
 
+    const isVideoNode = Boolean(
+      node.is_video ||
+        node.video_url ||
+        (Array.isArray(node.video_versions) && node.video_versions.length > 0)
+    );
     const videoUrl: string | undefined =
       node.video_url ||
       (Array.isArray(node.video_versions) ? node.video_versions[0]?.url : undefined);
@@ -2165,6 +2170,10 @@ async function fetchInstagramGraphQl(shortcode: string): Promise<MediaDownloadRe
           caption: captionText || "Acá tenés el video de Instagram",
         };
       }
+    }
+
+    if (isVideoNode) {
+      return null;
     }
 
     const imgUrl: string | undefined =
@@ -2400,37 +2409,50 @@ export async function downloadInstagram(rawUrl: string): Promise<MediaDownloadRe
 
   const shortcodeMatch = url.match(/(?:instagram\.com|instagr\.am)\/(?:reel|p|tv)\/([a-zA-Z0-9_-]+)/i);
   const shortcode = shortcodeMatch?.[1];
+  const isReelUrl = /\/(?:reel|reels)\//i.test(url);
+  let fallbackImage: MediaDownloadResult | null = null;
+
+  const pickResult = (res: MediaDownloadResult | null): MediaDownloadResult | null => {
+    if (!res || (!res.buffer && !res.url)) return null;
+    if (res.type === "video" || !isReelUrl) {
+      return res;
+    }
+    if (!fallbackImage) {
+      fallbackImage = res;
+    }
+    return null;
+  };
 
   // 1. Intentar con yt-dlp usando la URL normalizada
-  const dlResult = await downloadWithYtDlp(url, "Acá tenés el contenido de Instagram");
-  if (dlResult && (dlResult.buffer || dlResult.url)) {
-    return dlResult;
-  }
+  const dlResult = pickResult(await downloadWithYtDlp(url, "Acá tenés el contenido de Instagram"));
+  if (dlResult) return dlResult;
 
   // 2. Si yt-dlp falló, intentar GraphQL web de Instagram (útil cuando WhatsApp no genera preview)
   if (shortcode) {
-    const gqlResult = await fetchInstagramGraphQl(shortcode);
-    if (gqlResult && (gqlResult.buffer || gqlResult.url)) {
-      return gqlResult;
-    }
+    const gqlResult = pickResult(await fetchInstagramGraphQl(shortcode));
+    if (gqlResult) return gqlResult;
   }
 
   // 3. Scraper de OpenGraph + embed/captioned + /media/?size=l
-  const ogResult = await scrapeInstagramOg(url);
-  if (ogResult && (ogResult.buffer || ogResult.url)) {
-    return ogResult;
-  }
+  const ogResult = pickResult(await scrapeInstagramOg(url));
+  if (ogResult) return ogResult;
 
   // 4. Proxies OpenGraph de respaldo (vxinstagram / kkinstagram) cuando Render no tiene preview ni cookies
-  const proxyResult = await fetchInstagramViaEmbedProxies(url);
-  if (proxyResult && (proxyResult.buffer || proxyResult.url)) {
-    return proxyResult;
-  }
+  const proxyResult = pickResult(await fetchInstagramViaEmbedProxies(url));
+  if (proxyResult) return proxyResult;
 
   // 5. Fallback con Cobalt si está configurado
-  const cobaltResult = await downloadWithCobalt(url);
-  if (cobaltResult) {
-    return cobaltResult;
+  const cobaltResult = pickResult(await downloadWithCobalt(url));
+  if (cobaltResult) return cobaltResult;
+
+  if (fallbackImage) {
+    const img: MediaDownloadResult = fallbackImage;
+    return {
+      ...img,
+      caption: img.caption
+        ? `⚠️ No pude descargar el video, te dejo la portada:\n${img.caption}`
+        : "⚠️ No pude descargar el video, te dejo la portada.",
+    };
   }
 
   // 6. Si todas las opciones fallan
