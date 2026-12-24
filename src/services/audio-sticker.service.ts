@@ -21,7 +21,7 @@ export const AUDIO_STICKER_MIME = "audio/ogg; codecs=opus";
 
 export const MAX_STICKER_WEBP_BYTES = 500 * 1024;
 export const MAX_ANIMATED_STICKER_WEBP_BYTES = 950 * 1024;
-export const STICKER_MAX_FPS = 60;
+export const STICKER_MAX_FPS = 30;
 const MAX_AUDIO_BYTES = 60 * 1024;
 const MIN_AUDIO_DURATION_SEC = 0.25;
 const TEMP_DIR = path.resolve(process.cwd(), "temp");
@@ -384,6 +384,7 @@ interface WebpPreset {
   quality: number;
   compressionLevel: number;
   renderSize: number;
+  denoise?: boolean;
 }
 
 async function encodeAnimatedWebp(
@@ -393,12 +394,13 @@ async function encodeAnimatedWebp(
   preset: WebpPreset,
   encoder: "libwebp_anim" | "libwebp"
 ): Promise<Buffer> {
-  const { fps, quality, compressionLevel, renderSize } = preset;
-  // Si el bitrate exige bajar detalle, re-escalamos a 512x512 completo en vez de rellenar con bordes transparentes.
+  const { fps, quality, compressionLevel, renderSize, denoise } = preset;
+  const denoiseFilter = denoise ? ",hqdn3d=1.2:1.2:3:3" : "";
+  // Si el bitrate exige bajar detalle, re-escalamos a 512x512 completo con lanczos en vez de rellenar con bordes transparentes.
   const vf =
     renderSize >= 512
-      ? `fps=${fps},scale=512:512:force_original_aspect_ratio=increase:flags=lanczos,crop=512:512,format=yuv420p,setsar=1`
-      : `fps=${fps},scale=${renderSize}:${renderSize}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${renderSize}:${renderSize},scale=512:512:flags=bilinear,format=yuv420p,setsar=1`;
+      ? `fps=${fps},scale=512:512:force_original_aspect_ratio=increase:flags=lanczos,crop=512:512${denoiseFilter},format=yuv420p,setsar=1`
+      : `fps=${fps},scale=${renderSize}:${renderSize}:force_original_aspect_ratio=increase:flags=lanczos,crop=${renderSize}:${renderSize},scale=512:512:flags=lanczos${denoiseFilter},format=yuv420p,setsar=1`;
 
   await runFfmpeg(
     [
@@ -504,80 +506,45 @@ function buildAnimatedWebpPresets(
   maxFps: number,
   maxBytes: number
 ): WebpPreset[] {
-  const isHighBudget = maxBytes > 600 * 1024;
-  const isHighFpsSource = maxFps >= 45;
+  const kbPerSec = maxBytes / 1024 / safeDuration;
 
   let basePresets: WebpPreset[];
-  if (isHighFpsSource && safeDuration <= 3.5) {
-    const startQ = safeDuration <= 2.2 ? (isHighBudget ? 65 : 50) : isHighBudget ? 52 : 38;
-    basePresets = isHighBudget
-      ? [
-          { fps: 60, quality: startQ, compressionLevel: 1, renderSize: 512 },
-          { fps: 60, quality: 42, compressionLevel: 1, renderSize: 512 },
-          { fps: 50, quality: 38, compressionLevel: 1, renderSize: 512 },
-          { fps: 45, quality: 32, compressionLevel: 1, renderSize: 448 },
-          { fps: 30, quality: 36, compressionLevel: 1, renderSize: 512 },
-          { fps: 30, quality: 24, compressionLevel: 1, renderSize: 384 },
-        ]
-      : [
-          { fps: 60, quality: startQ, compressionLevel: 1, renderSize: 512 },
-          { fps: 50, quality: 32, compressionLevel: 1, renderSize: 448 },
-          { fps: 45, quality: 26, compressionLevel: 1, renderSize: 384 },
-          { fps: 30, quality: 30, compressionLevel: 1, renderSize: 512 },
-          { fps: 30, quality: 22, compressionLevel: 1, renderSize: 384 },
-          { fps: 24, quality: 16, compressionLevel: 1, renderSize: 320 },
-        ];
-  } else if (safeDuration <= 5.5) {
-    basePresets = isHighBudget
-      ? [
-          { fps: 30, quality: 65, compressionLevel: 1, renderSize: 512 },
-          { fps: 30, quality: 45, compressionLevel: 1, renderSize: 512 },
-          { fps: 30, quality: 30, compressionLevel: 1, renderSize: 384 },
-          { fps: 24, quality: 24, compressionLevel: 1, renderSize: 384 },
-          { fps: 24, quality: 18, compressionLevel: 1, renderSize: 320 },
-          { fps: 20, quality: 14, compressionLevel: 1, renderSize: 256 },
-        ]
-      : [
-          { fps: 30, quality: 50, compressionLevel: 1, renderSize: 512 },
-          { fps: 30, quality: 34, compressionLevel: 1, renderSize: 512 },
-          { fps: 30, quality: 22, compressionLevel: 1, renderSize: 384 },
-          { fps: 24, quality: 18, compressionLevel: 1, renderSize: 320 },
-          { fps: 24, quality: 12, compressionLevel: 1, renderSize: 256 },
-          { fps: 20, quality: 10, compressionLevel: 1, renderSize: 224 },
-        ];
+  if (kbPerSec >= 180) {
+    basePresets = [
+      { fps: 30, quality: 72, compressionLevel: 3, renderSize: 512 },
+      { fps: 30, quality: 58, compressionLevel: 4, renderSize: 512 },
+      { fps: 24, quality: 58, compressionLevel: 4, renderSize: 512 },
+      { fps: 24, quality: 46, compressionLevel: 4, renderSize: 512, denoise: true },
+      { fps: 20, quality: 48, compressionLevel: 4, renderSize: 512, denoise: true },
+    ];
+  } else if (kbPerSec >= 100) {
+    basePresets = [
+      { fps: 24, quality: 58, compressionLevel: 4, renderSize: 512 },
+      { fps: 20, quality: 50, compressionLevel: 4, renderSize: 512, denoise: true },
+      { fps: 16, quality: 48, compressionLevel: 4, renderSize: 512, denoise: true },
+      { fps: 15, quality: 42, compressionLevel: 4, renderSize: 512, denoise: true },
+      { fps: 12, quality: 42, compressionLevel: 4, renderSize: 512, denoise: true },
+    ];
   } else {
-    basePresets = isHighBudget
-      ? [
-          { fps: 30, quality: 38, compressionLevel: 1, renderSize: 512 },
-          { fps: 24, quality: 24, compressionLevel: 1, renderSize: 384 },
-          { fps: 20, quality: 16, compressionLevel: 1, renderSize: 256 },
-          { fps: 18, quality: 12, compressionLevel: 1, renderSize: 224 },
-          { fps: 16, quality: 8, compressionLevel: 1, renderSize: 192 },
-          { fps: 15, quality: 5, compressionLevel: 2, renderSize: 160 },
-        ]
-      : [
-          { fps: 20, quality: 10, compressionLevel: 1, renderSize: 256 },
-          { fps: 18, quality: 8, compressionLevel: 1, renderSize: 224 },
-          { fps: 16, quality: 6, compressionLevel: 1, renderSize: 192 },
-          { fps: 15, quality: 4, compressionLevel: 1, renderSize: 160 },
-          { fps: 15, quality: 3, compressionLevel: 2, renderSize: 144 },
-          { fps: 14, quality: 2, compressionLevel: 2, renderSize: 128 },
-        ];
+    basePresets = [
+      { fps: 15, quality: 46, compressionLevel: 4, renderSize: 512, denoise: true },
+      { fps: 12, quality: 40, compressionLevel: 4, renderSize: 512, denoise: true },
+      { fps: 12, quality: 32, compressionLevel: 4, renderSize: 448, denoise: true },
+      { fps: 10, quality: 34, compressionLevel: 4, renderSize: 512, denoise: true },
+    ];
   }
 
   const fallbackPresets: WebpPreset[] = [
-    { fps: 15, quality: 4, compressionLevel: 2, renderSize: 160 },
-    { fps: 12, quality: 3, compressionLevel: 2, renderSize: 144 },
-    { fps: 10, quality: 3, compressionLevel: 2, renderSize: 144 },
-    { fps: 8, quality: 2, compressionLevel: 3, renderSize: 128 },
-    { fps: 5, quality: 1, compressionLevel: 4, renderSize: 128 },
+    { fps: 10, quality: 28, compressionLevel: 5, renderSize: 384, denoise: true },
+    { fps: 8, quality: 28, compressionLevel: 5, renderSize: 320, denoise: true },
+    { fps: 6, quality: 24, compressionLevel: 5, renderSize: 320, denoise: true },
   ];
 
   const resolved: WebpPreset[] = [];
   const seen = new Set<string>();
   for (const p of [...basePresets, ...fallbackPresets]) {
     const clampedFps = Math.min(p.fps, maxFps);
-    const key = `${clampedFps}:${p.quality}:${p.renderSize}:${p.compressionLevel}`;
+    const key = `${clampedFps}:${p.quality}:${p.renderSize}:${p.compressionLevel}:${p.denoise ? 1 : 0}`;
     if (seen.has(key)) continue;
     seen.add(key);
     resolved.push({ ...p, fps: clampedFps });
@@ -587,7 +554,7 @@ function buildAnimatedWebpPresets(
 
 /**
  * Codifica un WebP animado 512x512 con chunk EXIF garantizando peso <= maxBytes,
- * priorizando la mayor fluidez posible (hasta 60 fps con libwebp_anim) según duración y FPS origen.
+ * priorizando calidad visual limpia y luego la mayor fluidez posible (hasta 30 fps con libwebp_anim).
  */
 export async function encodeBoundedAnimatedWebp(
   inputPath: string,
@@ -606,7 +573,7 @@ export async function encodeBoundedAnimatedWebp(
     sourceFps && Number.isFinite(sourceFps)
       ? Math.min(STICKER_MAX_FPS, Math.max(12, Math.round(sourceFps)))
       : 30;
-  const targetProxyFps = safeDuration <= 3.5 ? maxFps : Math.min(30, maxFps);
+  const targetProxyFps = maxFps;
 
   const sourceBytes =
     sourceMeta?.fileSizeBytes ??
@@ -639,13 +606,13 @@ export async function encodeBoundedAnimatedWebp(
       lastSize = withExif.length;
       if (withExif.length <= maxBytes) {
         console.log(
-          `[AudioSticker] WebP listo (${encoder}): ${(withExif.length / 1024).toFixed(1)}KB/${Math.round(maxBytes / 1024)}KB @ ${preset.fps}fps (q=${preset.quality}, src=${preset.renderSize}px)`
+          `[AudioSticker] WebP listo (${encoder}): ${(withExif.length / 1024).toFixed(1)}KB/${Math.round(maxBytes / 1024)}KB @ ${preset.fps}fps (q=${preset.quality}, src=${preset.renderSize}px, comp=${preset.compressionLevel}${preset.denoise ? ", denoise" : ""})`
         );
         return withExif;
       }
 
       if (Date.now() - startedAt > WEBP_TOTAL_BUDGET_MS && i < resolvedPresets.length - 1) {
-        const nextSafeIndex = Math.max(i, resolvedPresets.length - 5);
+        const nextSafeIndex = Math.max(i, resolvedPresets.length - 3);
         if (nextSafeIndex > i) {
           i = nextSafeIndex - 1;
         }
@@ -654,9 +621,7 @@ export async function encodeBoundedAnimatedWebp(
 
       const lastIndex = resolvedPresets.length - 1;
       const ratio = withExif.length / maxBytes;
-      if (ratio > 2.5 && i + 3 < lastIndex) {
-        i += 2;
-      } else if (ratio > 1.8 && i + 2 < lastIndex) {
+      if (ratio > 2.0 && i + 2 < lastIndex) {
         i += 1;
       }
     }

@@ -200,8 +200,8 @@ async function runTests(): Promise<void> {
     `Duración visual del WebP (${totalWebpMs}ms) debe quedar recortada cerca del máximo (~9.8s, <= 10s)`
   );
   assert.ok(
-    effectiveFps >= 14,
-    `El WebP debe mantener alta fluidez (>= 14 fps, fue ${effectiveFps.toFixed(1)} fps)`
+    effectiveFps >= 8,
+    `El WebP debe mantener fluidez aceptable (>= 8 fps en testsrc2 10s, fue ${effectiveFps.toFixed(1)} fps)`
   );
 
   assert.equal(prepared.audioBuffer.toString("ascii", 0, 4), "OggS");
@@ -292,7 +292,7 @@ async function runTests(): Promise<void> {
   await assertFullCanvasWebp(noisySticker, "!s alta entropía 10s");
   console.log(`   OK alta entropía 10s: WebP=${(noisySticker.length / 1024).toFixed(1)}KB`);
 
-  console.log("1h. Probando !s corto 2.0s @ 60fps -> alta fluidez (>= 40 fps) y WebP <= 950KB...");
+  console.log("1h. Probando !s corto 2.0s @ 60fps -> techo limpio 30fps (>= 28 fps) y WebP <= 950KB...");
   const fps60Vid = generateTestVideo(true, 2, { rate: 60, size: "512x512" });
   const fps60Sticker = await createAnimatedSticker(fps60Vid, 2);
   assert.ok(
@@ -304,14 +304,14 @@ async function runTests(): Promise<void> {
   const fps60Ms = (fps60Meta.delay || []).reduce((acc, d) => acc + d, 0);
   const fps60Effective = (fps60Meta.pages || 0) / (fps60Ms / 1000);
   assert.ok(
-    fps60Effective >= 40,
-    `!s 2s @ 60fps debe lograr >= 40 fps (fue ${fps60Effective.toFixed(1)} fps)`
+    fps60Effective >= 28 && fps60Effective <= 31,
+    `!s 2s @ 60fps debe quedar limitado al techo limpio de 30 fps (fue ${fps60Effective.toFixed(1)} fps)`
   );
   console.log(
     `   OK !s 2s @ 60fps: WebP=${(fps60Sticker.length / 1024).toFixed(1)}KB (${fps60Ms}ms @ ${fps60Effective.toFixed(1)}fps)`
   );
 
-  console.log("1i. Probando !s medio 4.8s @ 30fps -> 30fps HD y WebP <= 950KB...");
+  console.log("1i. Probando !s medio 4.8s @ 30fps -> alta nitidez y fluidez (>= 22 fps) y WebP <= 950KB...");
   const medVid = generateTestVideo(true, 4.8, { rate: 30, size: "512x512" });
   const medSticker = await createAnimatedSticker(medVid, 4.8);
   assert.ok(
@@ -323,8 +323,8 @@ async function runTests(): Promise<void> {
   const medMs = (medMeta.delay || []).reduce((acc, d) => acc + d, 0);
   const medEffective = (medMeta.pages || 0) / (medMs / 1000);
   assert.ok(
-    medEffective >= 28,
-    `!s 4.8s @ 30fps debe lograr >= 28 fps (fue ${medEffective.toFixed(1)} fps)`
+    medEffective >= 22,
+    `!s 4.8s @ 30fps debe lograr >= 22 fps (fue ${medEffective.toFixed(1)} fps)`
   );
   console.log(
     `   OK !s 4.8s @ 30fps: WebP=${(medSticker.length / 1024).toFixed(1)}KB (${medMs}ms @ ${medEffective.toFixed(1)}fps)`
