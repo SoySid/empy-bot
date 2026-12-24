@@ -27,7 +27,7 @@ import { ECONOMY_CONFIG } from "../config/economy.config.js";
 const TEMP_DIR = path.resolve(process.cwd(), "temp");
 
 async function executeDownloadSticker(ctx: CommandContext, withAudio: boolean): Promise<void> {
-  const { sock, msg, remoteJid, cleanText, senderProfile } = ctx;
+  const { sock, msg, remoteJid, cleanText, senderProfile, skipBalanceCharge } = ctx;
   const cmdName = withAudio ? "!dsa" : "!ds";
   const url = extractTargetUrl(ctx);
   const query = cleanText.trim();
@@ -60,23 +60,26 @@ async function executeDownloadSticker(ctx: CommandContext, withAudio: boolean): 
   }
 
   const senderJid = senderProfile?.jid || msg.key?.participant || msg.key?.remoteJid || "";
-  const balanceCheck = await modifyBalance(senderJid, -ECONOMY_CONFIG.COST_STICKER);
+  if (!skipBalanceCharge) {
+    const balanceCheck = await modifyBalance(senderJid, -ECONOMY_CONFIG.COST_STICKER);
 
-  if (!balanceCheck.success) {
-    const label = withAudio ? "sticker con sonido desde enlace" : "sticker desde enlace";
-    await sock.sendMessage(
-      remoteJid,
-      {
-        text: `💸 *Fondos insuficientes:* Crear un ${label} cuesta *$${ECONOMY_CONFIG.COST_STICKER}* fichas (tu saldo: *$${balanceCheck.oldBalance}*).\n\n¡Tirá \`!laburar\` o consultá tu \`!diario\` para juntar fondos!`,
-      },
-      { quoted: msg as any }
-    );
-    return;
+    if (!balanceCheck.success) {
+      const label = withAudio ? "sticker con sonido desde enlace" : "sticker desde enlace";
+      await sock.sendMessage(
+        remoteJid,
+        {
+          text: `💸 *Fondos insuficientes:* Crear un ${label} cuesta *$${ECONOMY_CONFIG.COST_STICKER}* fichas (tu saldo: *$${balanceCheck.oldBalance}*).\n\n¡Tirá \`!laburar\` o consultá tu \`!diario\` para juntar fondos!`,
+        },
+        { quoted: msg as any }
+      );
+      return;
+    }
   }
 
   let refunded = false;
+  const refundNotice = skipBalanceCharge ? "" : " Se te reembolsaron las fichas.";
   const refund = async () => {
-    if (!refunded) {
+    if (!skipBalanceCharge && !refunded) {
       refunded = true;
       await modifyBalance(senderJid, ECONOMY_CONFIG.COST_STICKER);
     }
@@ -189,7 +192,7 @@ async function executeDownloadSticker(ctx: CommandContext, withAudio: boolean): 
     if (error instanceof PrivateMediaQueueFullError) {
       await sock.sendMessage(
         remoteJid,
-        { text: `⏳ ${error.message} Se te reembolsaron las fichas.` },
+        { text: `⏳ ${error.message}${refundNotice}` },
         { quoted: msg as any }
       );
       return;
@@ -198,8 +201,8 @@ async function executeDownloadSticker(ctx: CommandContext, withAudio: boolean): 
     if (error instanceof AudioStickerError) {
       const userMessage =
         withAudio && error.code === "NO_AUDIO_TRACK"
-          ? "⚠️ Ese video no tiene pista de audio. Usá `!ds` si querés el sticker animado sin sonido. Se te reembolsaron las fichas."
-          : `⚠️ ${error.message} Se te reembolsaron las fichas.`;
+          ? `⚠️ Ese video no tiene pista de audio. Usá \`!ds\` si querés el sticker animado sin sonido.${refundNotice}`
+          : `⚠️ ${error.message}${refundNotice}`;
       await sock.sendMessage(remoteJid, { text: userMessage }, { quoted: msg as any });
       return;
     }
@@ -208,7 +211,7 @@ async function executeDownloadSticker(ctx: CommandContext, withAudio: boolean): 
     await sock.sendMessage(
       remoteJid,
       {
-        text: `❌ Falló la descarga o conversión a sticker${withAudio ? " con sonido" : ""}. Se te reembolsaron las fichas.`,
+        text: `❌ Falló la descarga o conversión a sticker${withAudio ? " con sonido" : ""}.${refundNotice}`,
       },
       { quoted: msg as any }
     );

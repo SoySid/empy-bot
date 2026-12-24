@@ -14,6 +14,7 @@ export interface CommandContext {
   quotedMsg?: proto.IMessage | null;
   botDigits?: string;
   botLidDigits?: string;
+  skipBalanceCharge?: boolean;
 }
 
 export interface Command {

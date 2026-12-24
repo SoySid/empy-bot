@@ -39,7 +39,9 @@ const PREFIX: string = process.env.BOT_PREFIX || "!";
  * Procesa comandos con prefijo (ej: !s, !descargar, !resumen).
  * Retorna true si un comando fue encontrado y ejecutado.
  */
-export async function handlePrefixCommand(ctx: MessageContext): Promise<boolean> {
+export async function handlePrefixCommand(
+  ctx: Omit<MessageContext, "senderProfile"> & { senderProfile?: MessageContext["senderProfile"] }
+): Promise<boolean> {
   const trimmed = ctx.body.trim();
   if (!trimmed.startsWith(PREFIX)) {
     return false;
@@ -127,6 +129,7 @@ export async function handlePrefixCommand(ctx: MessageContext): Promise<boolean>
         quotedMsg: ctx.quotedMsg,
         botDigits: ctx.botDigits,
         botLidDigits: ctx.botLidDigits,
+        skipBalanceCharge: ctx.skipBalanceCharge,
       });
       return true;
     } catch (cmdErr: any) {

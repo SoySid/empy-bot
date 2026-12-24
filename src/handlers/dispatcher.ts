@@ -61,7 +61,8 @@ function isSenderFlooding(senderJid: string): boolean {
   return entry.count > MAX_MESSAGES_PER_WINDOW;
 }
 
-const ALLOWED_PRIVATE_STICKER_COMMANDS = new Set([
+const ALLOWED_PRIVATE_UTILITY_COMMANDS = new Set([
+  // Stickers
   "s",
   "pegatina",
   "toimg",
@@ -78,6 +79,38 @@ const ALLOWED_PRIVATE_STICKER_COMMANDS = new Set([
   "dlstickeraudio",
   "dlsoundsticker",
   "descargarstickeraudio",
+  // Descargas
+  "descargar",
+  "d",
+  "dl",
+  "download",
+  "yt",
+  "youtube",
+  "tt",
+  "tk",
+  "tiktok",
+  "x",
+  "twitter",
+  "fb",
+  "facebook",
+  "ig",
+  "instagram",
+  "mp3",
+  "ytaudio",
+  "ytmp3",
+  // Audio y música
+  "audio",
+  "transcribir",
+  "resumir",
+  "t",
+  "shazam",
+  "musica",
+  "cancion",
+  "quees",
+  "quetemaes",
+  "letra",
+  "lyrics",
+  "letras",
 ]);
 
 function extractNormalizedPrefixCommand(body: string): string | null {
@@ -161,7 +194,7 @@ export async function dispatchMessage(sock: WASocket, msg: proto.IWebMessageInfo
     }
   }
 
-  // 3. Cerrojo estricto fail-closed: DMs solo para misiones activas y !s / !sa / !ds / !dsa de integrantes del grupo objetivo
+  // 3. DMs: misiones activas y comandos de utilidad (externos sin registro en DB ni cobro de fichas)
   const remoteJid = msg.key.remoteJid;
   if (!remoteJid) return;
 
@@ -208,16 +241,13 @@ export async function dispatchMessage(sock: WASocket, msg: proto.IWebMessageInfo
     }
 
     const dmCmd = extractNormalizedPrefixCommand(dmBody);
-    if (!dmCmd || !ALLOWED_PRIVATE_STICKER_COMMANDS.has(dmCmd)) {
+    if (!dmCmd || !ALLOWED_PRIVATE_UTILITY_COMMANDS.has(dmCmd)) {
       return;
     }
 
     const isMember =
       isOwner ||
       (await isTargetGroupMember(sock, [dmAuthor.canonicalJid, dmAuthor.rawSender, dmAlt]));
-    if (!isMember) {
-      return;
-    }
 
     const effectiveJid =
       dmAuthor.canonicalJid.endsWith("@s.whatsapp.net")
@@ -226,7 +256,9 @@ export async function dispatchMessage(sock: WASocket, msg: proto.IWebMessageInfo
           ? dmAlt
           : dmAuthor.canonicalJid || dmAuthor.rawSender;
 
-    const dmProfile = await resolveOrRegisterUser(effectiveJid, msg.pushName || null);
+    const dmProfile = isMember
+      ? await resolveOrRegisterUser(effectiveJid, msg.pushName || null)
+      : undefined;
 
     const dmContextInfo =
       normDm?.extendedTextMessage?.contextInfo ||
@@ -239,15 +271,20 @@ export async function dispatchMessage(sock: WASocket, msg: proto.IWebMessageInfo
     const dmHasMedia = !!(
       normDm?.imageMessage ||
       normDm?.videoMessage ||
+      normDm?.audioMessage ||
       normDm?.stickerMessage
     );
     const dmHasQuotedMedia = !!(
       dmQuotedMsg?.imageMessage ||
       dmQuotedMsg?.videoMessage ||
+      dmQuotedMsg?.audioMessage ||
       dmQuotedMsg?.stickerMessage
     );
 
-    const dmCtx: MessageContext = {
+    console.log(
+      `[Dispatcher DM] 🎯 !${dmCmd} de ${dmProfile?.primaryName || msg.pushName || "externo"} (${remoteJid}, externo=${!isMember})`
+    );
+    await handlePrefixCommand({
       sock,
       msg,
       remoteJid,
@@ -263,10 +300,8 @@ export async function dispatchMessage(sock: WASocket, msg: proto.IWebMessageInfo
       botLidDigits: "",
       hasMedia: dmHasMedia,
       hasQuotedMedia: dmHasQuotedMedia,
-    };
-
-    console.log(`[Dispatcher DM] 🎯 !${dmCmd} de integrante ${dmProfile.primaryName} (${remoteJid})`);
-    await handlePrefixCommand(dmCtx);
+      skipBalanceCharge: !isMember,
+    });
     return;
   }
 

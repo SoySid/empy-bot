@@ -59,7 +59,7 @@ export const sCommand: Command = {
   name: "s",
   aliases: ["pegatina", "toimg", "img", "togif", "gif"],
   description: "Comando universal para multimedia: crea stickers o los convierte a foto/gif.",
-  execute: async ({ sock, msg, remoteJid, quotedMsg, contextInfo, senderProfile }: CommandContext) => {
+  execute: async ({ sock, msg, remoteJid, quotedMsg, contextInfo, senderProfile, skipBalanceCharge }: CommandContext) => {
 
     const isDirectViewOnce = isViewOnce(msg) || isViewOnce(msg.message);
     const isQuotedViewOnce = isViewOnce(contextInfo?.quotedMessage) || isViewOnce(quotedMsg);
@@ -110,19 +110,20 @@ export const sCommand: Command = {
       return;
     }
 
-    // Cobro por uso de servicio multimedia
     const senderJid = senderProfile?.jid || msg.key?.participant || msg.key?.remoteJid || "";
-    const balanceCheck = await modifyBalance(senderJid, -ECONOMY_CONFIG.COST_STICKER);
+    if (!skipBalanceCharge) {
+      const balanceCheck = await modifyBalance(senderJid, -ECONOMY_CONFIG.COST_STICKER);
 
-    if (!balanceCheck.success) {
-      await sock.sendMessage(
-        remoteJid,
-        {
-          text: `💸 *Fondos insuficientes:* El servicio de stickers cuesta *$${ECONOMY_CONFIG.COST_STICKER}* fichas (tu saldo: *$${balanceCheck.oldBalance}*).\n\n¡Tirá \`!laburar\` o consultá tu \`!diario\` para juntar fondos!`,
-        },
-        { quoted: msg as any }
-      );
-      return;
+      if (!balanceCheck.success) {
+        await sock.sendMessage(
+          remoteJid,
+          {
+            text: `💸 *Fondos insuficientes:* El servicio de stickers cuesta *$${ECONOMY_CONFIG.COST_STICKER}* fichas (tu saldo: *$${balanceCheck.oldBalance}*).\n\n¡Tirá \`!laburar\` o consultá tu \`!diario\` para juntar fondos!`,
+          },
+          { quoted: msg as any }
+        );
+        return;
+      }
     }
 
     const runTask = async () => {
@@ -203,12 +204,14 @@ export const sCommand: Command = {
     try {
       await runHeavyMediaTask(runTask);
     } catch (error) {
-      // Reembolso garantizado en caso de falla técnica o cola saturada
-      await modifyBalance(senderJid, ECONOMY_CONFIG.COST_STICKER);
+      const refundNotice = skipBalanceCharge ? "" : " Se te reembolsaron las fichas.";
+      if (!skipBalanceCharge) {
+        await modifyBalance(senderJid, ECONOMY_CONFIG.COST_STICKER);
+      }
       if (error instanceof PrivateMediaQueueFullError) {
         await sock.sendMessage(
           remoteJid,
-          { text: `⏳ ${error.message} Se te reembolsaron las fichas.` },
+          { text: `⏳ ${error.message}${refundNotice}` },
           { quoted: msg as any }
         );
         return;
@@ -216,7 +219,7 @@ export const sCommand: Command = {
       if (error instanceof AudioStickerError) {
         await sock.sendMessage(
           remoteJid,
-          { text: `⚠️ ${error.message} Se te reembolsaron las fichas.` },
+          { text: `⚠️ ${error.message}${refundNotice}` },
           { quoted: msg as any }
         );
         return;
@@ -224,7 +227,7 @@ export const sCommand: Command = {
       console.error("[Sticker Command] Error:", error);
       await sock.sendMessage(
         remoteJid,
-        { text: "❌ Falló el procesamiento del multimedia. Se te reembolsaron las fichas." },
+        { text: `❌ Falló el procesamiento del multimedia.${refundNotice}` },
         { quoted: msg as any }
       );
     }

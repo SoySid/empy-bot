@@ -52,7 +52,7 @@ export const saCommand: Command = {
   name: "sa",
   aliases: ["stickeraudio", "audiosticker"],
   description: "Crea un sticker con sonido nativo de WhatsApp a partir de un video.",
-  execute: async ({ sock, msg, remoteJid, quotedMsg, contextInfo, senderProfile }: CommandContext) => {
+  execute: async ({ sock, msg, remoteJid, quotedMsg, contextInfo, senderProfile, skipBalanceCharge }: CommandContext) => {
     const isDirectViewOnce = isViewOnce(msg) || isViewOnce(msg.message);
     const isQuotedViewOnce = isViewOnce(contextInfo?.quotedMessage) || isViewOnce(quotedMsg);
 
@@ -100,17 +100,19 @@ export const saCommand: Command = {
     }
 
     const senderJid = senderProfile?.jid || msg.key?.participant || msg.key?.remoteJid || "";
-    const balanceCheck = await modifyBalance(senderJid, -ECONOMY_CONFIG.COST_STICKER);
+    if (!skipBalanceCharge) {
+      const balanceCheck = await modifyBalance(senderJid, -ECONOMY_CONFIG.COST_STICKER);
 
-    if (!balanceCheck.success) {
-      await sock.sendMessage(
-        remoteJid,
-        {
-          text: `💸 *Fondos insuficientes:* Crear un sticker con sonido cuesta *$${ECONOMY_CONFIG.COST_STICKER}* fichas (tu saldo: *$${balanceCheck.oldBalance}*).\n\n¡Tirá \`!laburar\` o consultá tu \`!diario\` para juntar fondos!`,
-        },
-        { quoted: msg as any }
-      );
-      return;
+      if (!balanceCheck.success) {
+        await sock.sendMessage(
+          remoteJid,
+          {
+            text: `💸 *Fondos insuficientes:* Crear un sticker con sonido cuesta *$${ECONOMY_CONFIG.COST_STICKER}* fichas (tu saldo: *$${balanceCheck.oldBalance}*).\n\n¡Tirá \`!laburar\` o consultá tu \`!diario\` para juntar fondos!`,
+          },
+          { quoted: msg as any }
+        );
+        return;
+      }
     }
 
     const runTask = async () => {
@@ -145,7 +147,10 @@ export const saCommand: Command = {
     try {
       await runHeavyMediaTask(runTask);
     } catch (error) {
-      await modifyBalance(senderJid, ECONOMY_CONFIG.COST_STICKER);
+      const refundNotice = skipBalanceCharge ? "" : " Se te reembolsaron las fichas.";
+      if (!skipBalanceCharge) {
+        await modifyBalance(senderJid, ECONOMY_CONFIG.COST_STICKER);
+      }
 
       if (msg.key) {
         await sock.sendMessage(remoteJid, { react: { text: "⚠️", key: msg.key } });
@@ -154,7 +159,7 @@ export const saCommand: Command = {
       if (error instanceof PrivateMediaQueueFullError) {
         await sock.sendMessage(
           remoteJid,
-          { text: `⏳ ${error.message} Se te reembolsaron las fichas.` },
+          { text: `⏳ ${error.message}${refundNotice}` },
           { quoted: msg as any }
         );
         return;
@@ -166,8 +171,8 @@ export const saCommand: Command = {
         );
         const userMessage =
           error.code === "NO_AUDIO_TRACK"
-            ? "⚠️ Ese video no tiene pista de audio. Usá `!s` si querés un sticker animado sin sonido. Se te reembolsaron las fichas."
-            : `⚠️ ${error.message} Se te reembolsaron las fichas.`;
+            ? `⚠️ Ese video no tiene pista de audio. Usá \`!s\` si querés un sticker animado sin sonido.${refundNotice}`
+            : `⚠️ ${error.message}${refundNotice}`;
 
         await sock.sendMessage(remoteJid, { text: userMessage }, { quoted: msg as any });
         return;
@@ -176,7 +181,7 @@ export const saCommand: Command = {
       console.error("[SA Command] Error:", error);
       await sock.sendMessage(
         remoteJid,
-        { text: "❌ No pude generar el sticker con sonido. Se te reembolsaron las fichas." },
+        { text: `❌ No pude generar el sticker con sonido.${refundNotice}` },
         { quoted: msg as any }
       );
     }

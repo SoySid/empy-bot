@@ -18,4 +18,5 @@ export interface MessageContext {
   botLidDigits: string;
   hasMedia?: boolean;
   hasQuotedMedia?: boolean;
+  skipBalanceCharge?: boolean;
 }
