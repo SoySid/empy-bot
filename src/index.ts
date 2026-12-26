@@ -48,6 +48,7 @@ import {
   queueAuthSync,
   clearAuthFromDb,
 } from "./services/db/auth-sync.service.js";
+import { announceNewReleaseIfNeeded } from "./services/release.service.js";
 
 // Blindaje global anti-caídas
 process.on("uncaughtException", (err) => {
@@ -369,6 +370,7 @@ async function connectToWhatsApp(): Promise<void> {
         setTimeout(async () => {
           if (currentSock) {
             await syncGroupParticipants(currentSock, TARGET_GROUP_JID);
+            await announceNewReleaseIfNeeded(currentSock, TARGET_GROUP_JID);
           }
         }, 3500);
 

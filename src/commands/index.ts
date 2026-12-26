@@ -4,6 +4,7 @@ import { bugCommand, ideaCommand, listaCommand, borrarIdeaCommand } from "./feed
 import { searchCommand } from "./search.js";
 import { shutdownCommand } from "./shutdown.js";
 import { reglaCommand } from "./regla.js";
+import { versionCommand } from "./version.js";
 import { sCommand } from "./s.js";
 import { saCommand } from "./sa.js";
 import { stickerCommand } from "./sticker.js";
@@ -255,6 +256,7 @@ const staticCommands: Command[] = [
   searchCommand,
   shutdownCommand,
   reglaCommand,
+  versionCommand,
 ];
 
 // Comandos dinámicos: un comando por cada FISH_VOICE_* en el .env

@@ -1,0 +1,12 @@
+[
+  {
+    "version": "2.3.0",
+    "date": "2026-12-26",
+    "title": "Juego UNO y avisos de versión",
+    "changes": [
+      "Se agregó el juego UNO multijugador (!uno) y 1 vs Empy (!uno solo)",
+      "Apilado de +2/+4, mano por privado solo en tu turno y robo automático con !mazo o !robar",
+      "Sistema automático de versiones y comando !version para ver los cambios"
+    ]
+  }
+]
