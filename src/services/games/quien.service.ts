@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { prisma } from "../db/prisma.js";
 import { modifyBalance } from "../economy.service.js";
+import { cleanJid, resolveToCanonicalJid } from "../whatsapp-identity.js";
 
 const MIN_CANDIDATES = 2;
 const SUSPECT_DISPLAY_MAX = 8;
@@ -124,15 +125,111 @@ function shuffleArray<T>(items: T[]): T[] {
   return copy;
 }
 
+const GENERIC_PLACEHOLDER_REGEX =
+  /^(usuario(_\d+)?|user(_\d+)?|desconocido|unknown|anonimo|empy(\s*-?\s*bot)?|bot|lid_\d+)$/i;
+
 export function normalizeName(raw: string): string {
   return raw
-    .normalize("NFD")
+    .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/@/g, "")
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/[^a-z0-9\s]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+export function normalizeCompactName(raw: string): string {
+  return normalizeName(raw).replace(/\s+/g, "");
+}
+
+export function cleanDisplayName(raw: string): string {
+  if (!raw) return "";
+  return raw
+    .normalize("NFKC")
+    .replace(/[^\p{Script=Latin}0-9\s'._-]/gu, " ")
+    .replace(/^[^a-zA-ZÀ-ÿ0-9]+|[^a-zA-ZÀ-ÿ0-9]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function isValidHumanDisplayName(raw?: string | null): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+
+  if (/^[@+]?\s*\d[\d\s\-().]{5,}$/.test(trimmed)) return false;
+
+  const cleaned = cleanDisplayName(trimmed);
+  if (!cleaned) return false;
+
+  const norm = normalizeName(cleaned);
+  if (!norm) return false;
+  if (GENERIC_PLACEHOLDER_REGEX.test(cleaned) || GENERIC_PLACEHOLDER_REGEX.test(norm)) {
+    return false;
+  }
+
+  if (/\d{7,}/.test(norm.replace(/\s+/g, ""))) return false;
+
+  const letterCount = (norm.match(/[a-z]/g) || []).length;
+  return letterCount >= 2;
+}
+
+function sanitizeCandidateJid(rawJid?: string | null): string | null {
+  if (!rawJid) return null;
+  const trimmed = rawJid.trim();
+  if (!trimmed || !trimmed.includes("@")) return null;
+  if (
+    trimmed.includes("@g.us") ||
+    trimmed.includes("@broadcast") ||
+    trimmed.includes("bot@s.whatsapp.net") ||
+    trimmed.includes("empy@s.whatsapp.net")
+  ) {
+    return null;
+  }
+
+  // Extrae un JID válido incluso si vino envuelto en texto/paréntesis (ej: "Nombre (549...@s.whatsapp.net)")
+  const match = trimmed.match(/(\d{8,20}(?::\d+)?@(?:s\.whatsapp\.net|lid))/i);
+  if (!match) return null;
+
+  const cleaned = cleanJid(match[1]);
+  return cleaned || null;
+}
+
+function addAcceptedVariants(target: Set<string>, raw?: string | null): void {
+  if (!raw || !isValidHumanDisplayName(raw)) return;
+  const norm = normalizeName(raw);
+  if (norm) target.add(norm);
+  const compact = normalizeCompactName(raw);
+  if (compact && compact.length >= 2) target.add(compact);
+}
+
+function resolveQuienDisplayName(
+  profile:
+    | {
+        primaryName: string;
+        realName: string | null;
+        pushName: string | null;
+        aliases: Array<{ alias: string; normalized: string }>;
+      }
+    | undefined,
+  latestName: string
+): string | null {
+  const candidates: Array<string | null | undefined> = [
+    profile?.primaryName,
+    profile?.realName,
+    profile?.pushName,
+    ...(profile?.aliases?.map((a) => a.alias) ?? []),
+    latestName,
+  ];
+
+  for (const raw of candidates) {
+    if (isValidHumanDisplayName(raw)) {
+      const cleaned = cleanDisplayName(raw!);
+      if (cleaned) return cleaned;
+    }
+  }
+  return null;
 }
 
 function sanitizeQuoteBody(rawBody: string): string {
@@ -170,19 +267,24 @@ function collectCleanMessages(
   byUser: Map<string, UserMessageBucket>
 ): void {
   for (const row of rows) {
-    if (!row.userJid || row.userJid.includes("bot@s.whatsapp.net")) continue;
+    const sanitizedJid = sanitizeCandidateJid(row.userJid);
+    if (!sanitizedJid) continue;
+    if (row.senderName && /^empy(\s*-?\s*bot)?$/i.test(row.senderName.trim())) continue;
+
     const cleaned = sanitizeQuoteBody(row.body || "");
     if (!isCleanGameMessage(cleaned)) continue;
 
     const dedupKey = cleaned.toLowerCase();
-    let bucket = byUser.get(row.userJid);
+    let bucket = byUser.get(sanitizedJid);
     if (!bucket) {
       bucket = {
-        latestName: row.senderName || row.userJid.split("@")[0],
+        latestName: row.senderName || "",
         seenBodies: new Set<string>(),
         messages: [],
       };
-      byUser.set(row.userJid, bucket);
+      byUser.set(sanitizedJid, bucket);
+    } else if (!isValidHumanDisplayName(bucket.latestName) && isValidHumanDisplayName(row.senderName)) {
+      bucket.latestName = row.senderName;
     }
 
     if (bucket.seenBodies.has(dedupKey)) continue;
@@ -279,11 +381,32 @@ export async function startQuienGame(
 
     const [rawWindows, embRows] = await Promise.all([Promise.all(rawQueries), embQuery]);
 
-    const byUser = new Map<string, UserMessageBucket>();
+    const rawByUser = new Map<string, UserMessageBucket>();
     for (const windowRows of rawWindows) {
-      collectCleanMessages(windowRows, byUser);
+      collectCleanMessages(windowRows, rawByUser);
     }
-    collectCleanMessages(embRows, byUser);
+    collectCleanMessages(embRows, rawByUser);
+
+    // Unificar buckets que resuelven al mismo JID canónico (ej: LID + teléfono o JID corrupto)
+    const byUser = new Map<string, UserMessageBucket>();
+    for (const [rawJid, bucket] of rawByUser.entries()) {
+      const canonical = (await resolveToCanonicalJid(rawJid)) || rawJid;
+      const existing = byUser.get(canonical);
+      if (!existing) {
+        byUser.set(canonical, bucket);
+      } else {
+        if (!isValidHumanDisplayName(existing.latestName) && isValidHumanDisplayName(bucket.latestName)) {
+          existing.latestName = bucket.latestName;
+        }
+        for (const msgText of bucket.messages) {
+          const dedupKey = msgText.toLowerCase();
+          if (!existing.seenBodies.has(dedupKey)) {
+            existing.seenBodies.add(dedupKey);
+            existing.messages.push(msgText);
+          }
+        }
+      }
+    }
 
     const eligible = Array.from(byUser.entries()).filter(([, data]) => data.messages.length >= 1);
     if (eligible.length < MIN_CANDIDATES) {
@@ -300,6 +423,8 @@ export async function startQuienGame(
       select: {
         jid: true,
         primaryName: true,
+        realName: true,
+        pushName: true,
         aliases: {
           select: {
             alias: true,
@@ -315,21 +440,20 @@ export async function startQuienGame(
 
     for (const [jid, data] of eligible) {
       const profile = profileMap.get(jid);
-      const displayName = (profile?.primaryName || data.latestName || jid.split("@")[0]).trim();
+      const displayName = resolveQuienDisplayName(profile, data.latestName);
+      if (!displayName) continue;
+
       const accepted = new Set<string>();
-
-      const normDisplay = normalizeName(displayName);
-      if (normDisplay) accepted.add(normDisplay);
-
-      const normFallback = normalizeName(data.latestName);
-      if (normFallback) accepted.add(normFallback);
+      addAcceptedVariants(accepted, displayName);
+      addAcceptedVariants(accepted, profile?.primaryName);
+      addAcceptedVariants(accepted, profile?.realName);
+      addAcceptedVariants(accepted, profile?.pushName);
+      addAcceptedVariants(accepted, data.latestName);
 
       if (profile?.aliases) {
         for (const a of profile.aliases) {
-          const n1 = normalizeName(a.normalized || "");
-          const n2 = normalizeName(a.alias || "");
-          if (n1) accepted.add(n1);
-          if (n2) accepted.add(n2);
+          addAcceptedVariants(accepted, a.alias);
+          addAcceptedVariants(accepted, a.normalized);
         }
       }
 
@@ -339,6 +463,32 @@ export async function startQuienGame(
         name: displayName,
         messages: data.messages,
       });
+    }
+
+    // Permitir adivinar por nombre individual en nombres compuestos si no colisiona con otro sospechoso
+    const primaryNamesSet = new Set(candidateInfos.map((c) => normalizeName(c.name)));
+    const tokenOwners = new Map<string, string[]>();
+    for (const c of candidateInfos) {
+      const tokens = normalizeName(c.name).split(" ").filter((t) => t.length >= 3);
+      if (tokens.length <= 1) continue;
+      for (const token of tokens) {
+        const owners = tokenOwners.get(token) ?? [];
+        if (!owners.includes(c.jid)) owners.push(c.jid);
+        tokenOwners.set(token, owners);
+      }
+    }
+    for (const [token, owners] of tokenOwners.entries()) {
+      if (owners.length === 1 && !primaryNamesSet.has(token)) {
+        acceptedNamesByJid.get(owners[0])?.add(token);
+      }
+    }
+
+    if (candidateInfos.length < MIN_CANDIDATES) {
+      return {
+        success: false,
+        error:
+          "Todavía no hay suficientes participantes con nombre registrado y frases limpias para jugar a *¿Quién lo dijo?*.",
+      };
     }
 
     interface QuotePoolItem {
@@ -387,7 +537,15 @@ export async function startQuienGame(
       lastWinnerJid: chosen.candidate.jid,
     });
 
-    const otherCandidates = candidateInfos.filter((c) => c.jid !== chosen.candidate.jid);
+    const chosenNormName = normalizeName(chosen.candidate.name);
+    const seenSuspectNames = new Set<string>([chosenNormName]);
+    const otherCandidates = candidateInfos.filter((c) => {
+      if (c.jid === chosen.candidate.jid) return false;
+      const n = normalizeName(c.name);
+      if (seenSuspectNames.has(n)) return false;
+      seenSuspectNames.add(n);
+      return true;
+    });
     const sampledOthers = shuffleArray(otherCandidates).slice(0, SUSPECT_DISPLAY_MAX - 1);
     const displayedSuspects = shuffleArray([chosen.candidate, ...sampledOthers]);
 
@@ -436,12 +594,35 @@ export async function checkQuienGuess(
   if (!parsed.success) return { matched: false };
 
   const normGuess = normalizeName(parsed.data);
+  const compactGuess = normalizeCompactName(parsed.data);
   if (!normGuess) return { matched: false };
+
+  const matchesAccepted = (accepted?: Set<string>): boolean => {
+    if (!accepted) return false;
+    return accepted.has(normGuess) || (compactGuess.length >= 2 && accepted.has(compactGuess));
+  };
+
+  // Priorizar validación directa contra el ganador para evitar falsos negativos si existen nombres similares
+  if (matchesAccepted(game.acceptedNamesByJid.get(game.winnerJid))) {
+    clearTimeout(game.timer);
+    activeQuienGames.delete(remoteJid);
+
+    const reward = game.baseReward;
+    const balanceRes = await modifyBalance(guesserJid, reward);
+
+    return {
+      matched: true,
+      isCorrect: true,
+      game,
+      reward,
+      newBalance: balanceRes.newBalance,
+    };
+  }
 
   let matchedCandidate: { jid: string; name: string } | null = null;
   for (const candidate of game.candidates) {
-    const accepted = game.acceptedNamesByJid.get(candidate.jid);
-    if (accepted && accepted.has(normGuess)) {
+    if (candidate.jid === game.winnerJid) continue;
+    if (matchesAccepted(game.acceptedNamesByJid.get(candidate.jid))) {
       matchedCandidate = candidate;
       break;
     }
@@ -451,25 +632,9 @@ export async function checkQuienGuess(
     return { matched: false };
   }
 
-  if (matchedCandidate.jid !== game.winnerJid) {
-    return {
-      matched: true,
-      isCorrect: false,
-      guessedName: matchedCandidate.name,
-    };
-  }
-
-  clearTimeout(game.timer);
-  activeQuienGames.delete(remoteJid);
-
-  const reward = game.baseReward;
-  const balanceRes = await modifyBalance(guesserJid, reward);
-
   return {
     matched: true,
-    isCorrect: true,
-    game,
-    reward,
-    newBalance: balanceRes.newBalance,
+    isCorrect: false,
+    guessedName: matchedCandidate.name,
   };
 }

@@ -185,7 +185,7 @@ Es posible anteponer etiquetas entre corchetes para alterar la entonación del m
 | Comando | Alias | Descripción |
 | :--- | :--- | :--- |
 | `!dolar` | `!dólar`, `!usd` | Muestra la cotización del dólar en Argentina (Oficial, Blue, MEP, Tarjeta, CCL y Cripto). |
-| `!clima <ciudad>` | `!tiempo`, `!openmeteo` | Estado del tiempo, temperatura, sensación térmica, humedad y viento mediante Open-Meteo (por defecto Buenos Aires). |
+| `!clima [ciudad\|historial]` | `!tiempo`, `!temperatura`, `!weather` | Estado del tiempo, temperatura, sensación térmica, humedad, viento y prob. de lluvia con WeatherAPI (respaldo METAR + MET Norway) e historial automático de tu última ciudad. |
 | `!hoy` | `!undiacomohoy`, `!efemerides`, `!historia` | Muestra acontecimientos históricos y efemérides ocurridos en la fecha actual mediante Wikimedia. |
 | `!peli <título>` | `!pelicula`, `!serie`, `!tmdb`, `!imdb` | Ficha técnica de películas y series con sinopsis, puntuación, año y plataformas de streaming disponibles. |
 
