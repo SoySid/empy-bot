@@ -1,5 +1,15 @@
 [
   {
+    "version": "2.3.1",
+    "date": "2026-12-26",
+    "title": "Nuevo proveedor de clima, historial personal y nombres en !quien",
+    "changes": [
+      "Clima (!clima) migrado a WeatherAPI con respaldo automático (METAR + MET Norway) y línea destacada de sensación térmica",
+      "Historial automático de clima por usuario: al escribir !clima sin ciudad consulta tu última búsqueda (y !clima historial muestra tus últimas 5)",
+      "Corrección de nombres en !quien: se aceptan nombres sin símbolos ni adornos (ej. dani para ꧁Dani꧂), nombres compuestos y se excluyen usuarios sin nombre real"
+    ]
+  },
+  {
     "version": "2.3.0",
     "date": "2026-12-26",
     "title": "Juego UNO y avisos de versión",
