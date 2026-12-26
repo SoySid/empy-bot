@@ -67,6 +67,10 @@ export const juegosCommand: Command = {
       `• Pensás un personaje real o ficticio y Empy intenta adivinarlo en hasta 20 preguntas.\n` +
       `• Respondés directo en el chat: \`1\` Sí · \`2\` No · \`3\` No sé · \`4\` Prob. sí · \`5\` Prob. no.\n` +
       `• *Premio:* *$12.000* fichas si adivina (≥5 preg.) o *$60.000 a $100.000* fichas si lográs vencerlo.\n\n` +
+      `🃏 *16. UNO* (\`!uno [apuesta]\`, \`!uno solo\`, \`!tirar\`, \`!mazo\`, \`!mano\`)\n` +
+      `• Mano privada por DM (solo cuando arranca o llega tu turno) y jugadas rápidas en el grupo.\n` +
+      `• Stacking de \`+2\`/\`+4\`, modo 1 vs Empy (\`!uno solo\`) y robo ágil con paso automático (\`!mazo\` o \`!robar\`).\n` +
+      `• *Premio:* Gratis con premio de la casa (*$15.000 a $60.000*) o pozo con apuesta opcional.\n\n` +
       `🎭 *Humor y Generadores:*\n` +
       `• \`!roast\` — Bardeo visual con remate ácido citando una foto o sticker.\n` +
       `• \`!tweet <texto> [@user]\` — Genera una imagen de tweet verificado en modo oscuro.\n` +

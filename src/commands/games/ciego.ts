@@ -12,6 +12,10 @@ import {
   isImpostorGameActive,
   joinImpostorGame,
 } from "../../services/games/impostor.service.js";
+import {
+  isUnoLobbyActive,
+  joinUnoGame,
+} from "../../services/games/uno.service.js";
 
 export const ciegoCommand: Command = {
   name: "ciego",
@@ -107,10 +111,26 @@ export const ciegoCommand: Command = {
 export const unirmeCommand: Command = {
   name: "unirme",
   aliases: ["unir", "join", "entrar", "anotarme"],
-  description: "Se une a la convocatoria activa de El Número Ciego o El Impostor (!unirme).",
+  description: "Se une a la convocatoria activa de El Número Ciego, El Impostor o UNO (!unirme).",
   execute: async ({ sock, remoteJid, msg, senderProfile }: CommandContext) => {
     const senderJid = senderProfile?.jid || msg.key?.participant || remoteJid;
     const senderName = senderProfile?.primaryName || "Jugador";
+
+    if (isUnoLobbyActive(remoteJid) && !isCiegoGameActive(remoteJid) && !isImpostorGameActive(remoteJid)) {
+      const res = await joinUnoGame(remoteJid, senderJid, senderName);
+      if (!res.success) {
+        await sock.sendMessage(remoteJid, { text: res.error || "No se pudo unir al UNO." }, { quoted: msg as any });
+        return;
+      }
+
+      const potNote = res.betAmount && res.betAmount > 0 ? ` · Pozo: *$${res.pot?.toLocaleString("es-AR")}*` : "";
+      await sock.sendMessage(
+        remoteJid,
+        { text: `✅ *${senderName}* se unió al UNO (${res.totalPlayers} jugadores${potNote}).` },
+        { quoted: msg as any }
+      );
+      return;
+    }
 
     if (isImpostorGameActive(remoteJid) && !isCiegoGameActive(remoteJid)) {
       const res = joinImpostorGame(remoteJid, senderJid, senderName);
@@ -130,7 +150,7 @@ export const unirmeCommand: Command = {
     if (!isCiegoGameActive(remoteJid)) {
       await sock.sendMessage(
         remoteJid,
-        { text: "⚠️ No hay ninguna convocatoria activa en este grupo. Podés iniciar una con `!ciego` o `!impostor`." },
+        { text: "⚠️ No hay ninguna convocatoria activa en este grupo. Podés iniciar una con `!ciego`, `!impostor` o `!uno`." },
         { quoted: msg as any }
       );
       return;

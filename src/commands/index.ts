@@ -118,6 +118,10 @@ import {
   terminarImpostorCommand,
   quienCommand,
   akinatorCommand,
+  unoCommand,
+  tirarCommand,
+  mazoCommand,
+  manoCommand,
 } from "./games/index.js";
 
 // Comandos estáticos
@@ -223,6 +227,10 @@ const staticCommands: Command[] = [
   terminarImpostorCommand,
   quienCommand,
   akinatorCommand,
+  unoCommand,
+  tirarCommand,
+  mazoCommand,
+  manoCommand,
   hoyCommand,
   cumpleCommand,
   letraCommand,

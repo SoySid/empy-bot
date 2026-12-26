@@ -2,6 +2,7 @@ import { Command, CommandContext } from "../types.js";
 import { executeRobbery } from "../../services/economy.service.js";
 import { formatUserName } from "../../services/db/user.service.js";
 import { isBotJid, normalizeToPhoneJid } from "../../services/whatsapp-identity.js";
+import { drawUnoCards, isPlayerInActiveUno } from "../../services/games/uno.service.js";
 
 export const robarCommand: Command = {
   name: "robar",
@@ -17,6 +18,14 @@ export const robarCommand: Command = {
       "";
 
     if (!rawVictim) {
+      if (isPlayerInActiveUno(remoteJid, senderJid)) {
+        const res = await drawUnoCards(remoteJid, senderJid, sock);
+        if (!res.success) {
+          await sock.sendMessage(remoteJid, { text: res.error || "No se pudo robar carta." }, { quoted: msg as any });
+        }
+        return;
+      }
+
       await sock.sendMessage(
         remoteJid,
         {

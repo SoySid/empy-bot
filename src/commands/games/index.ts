@@ -19,3 +19,4 @@ export { ciegoCommand, unirmeCommand } from "./ciego.js";
 export { impostorCommand, votarCommand, terminarImpostorCommand } from "./impostor.js";
 export { quienCommand } from "./quien.js";
 export { akinatorCommand } from "./akinator.js";
+export { unoCommand, tirarCommand, mazoCommand, manoCommand } from "./uno.js";

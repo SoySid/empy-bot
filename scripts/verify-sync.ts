@@ -46,6 +46,7 @@ function verifySync(): void {
     ciego: { triggers: ["!ciego", "!elnumero"], label: "El Número Ciego" },
     quien: { triggers: ["!quien", "!quiendijo"], label: "¿Quién lo dijo?" },
     akinator: { triggers: ["!akinator", "!aki"], label: "Akinator" },
+    uno: { triggers: ["!uno", "!tirar", "!mazo"], label: "UNO" },
   };
 
   for (const [key, meta] of Object.entries(expectedGames)) {
